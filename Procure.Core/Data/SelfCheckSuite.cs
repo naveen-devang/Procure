@@ -48,6 +48,7 @@ namespace Procure.Data
                 QuoteMathSelfCheck.Run();
                 Procure.Models.RequestForQuotation.ApprovalSelfCheck();
                 ReleaseNotesFormat.SelfCheck();
+                UpdateInstallRulesSelfCheck.Run();
                 UpdateDownloadCoordinatorSelfCheck.Run();
             }
 
