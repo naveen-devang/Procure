@@ -31,17 +31,24 @@ public sealed partial class MainWindow
         {
             var target = UpdateStateStore.GetPendingApplyVersion();
             if (string.IsNullOrEmpty(target)) return;
-            UpdateStateStore.SetPendingApplyVersion(null);   // announce once
 
             var updates = App.Services.GetRequiredService<IUpdateService>();
-            if (updates.CurrentVersionString == "Dev build") return;
-            if (Version.TryParse(target.Split('-')[0], out var want) && updates.CurrentVersion >= want) return;
+            if (updates.CurrentVersionString == "Dev build"
+                || (Version.TryParse(target.Split('-')[0], out var want) && updates.CurrentVersion >= want))
+            {
+                UpdateStateStore.SetPendingApplyVersion(null);   // it installed
+                return;
+            }
 
+            CrashLog.Write($"UPDATE FAILED: still on {updates.CurrentVersionString}, wanted {target}");
             await Task.Delay(4000);   // after the first screen and the background check
             var dialogs = App.Services.GetRequiredService<IDialogService>();
+            // Waits behind any other open dialog (the dialog service shows one at a time). The marker is
+            // cleared only once this has been seen - clearing it first lost the message for good.
             var choice = await dialogs.DisplayActionSheetAsync(
                 $"The update to v{target} did not install",
                 "Not now", null, "Try again", "Download the installer");
+            UpdateStateStore.SetPendingApplyVersion(null);   // announced
 
             if (choice == "Try again")
             {

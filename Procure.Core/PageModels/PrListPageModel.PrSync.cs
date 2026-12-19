@@ -161,8 +161,12 @@ namespace Procure.PageModels
 
             var newById = newItems.ToDictionary(i => i.Id);
 
-            int addedLines = 0, retitled = 0, requantified = 0, purged = 0, needsRepricing = 0, lastPriceUpdated = 0;
+            int addedLines = 0, retitled = 0, requantified = 0, purged = 0, needsRepricing = 0, lastPriceUpdated = 0, reordered = 0;
             var touchedRfqs = new List<RequestForQuotation>();
+
+            // Only when this edit moved the requisition's own lines: a quantity fix must not reshuffle a
+            // quote that is laid out in the vendor's order.
+            var prReordered = QuoteLineOrder.PrOrderChanged(oldItems, newItems);
 
             foreach (var rfq in pr.Rfqs)
             {
@@ -298,6 +302,14 @@ namespace Procure.PageModels
                     changed = true;
                 }
 
+                // Lines dragged into a new order on the requisition: an open quote follows, so the sheet
+                // and Copy for email read the same way. An ordered quote keeps the order that went out.
+                if (quoteOpen && prReordered && QuoteLineOrder.FollowPr(rfq.Items, newItems))
+                {
+                    reordered++;
+                    changed = true;
+                }
+
                 if (changed)
                 {
                     touchedRfqs.Add(rfq);
@@ -327,7 +339,7 @@ namespace Procure.PageModels
                 }
             }
 
-            return BuildSyncSummary(touchedRfqs.Count, addedLines, retitled, requantified, purged, needsRepricing, lastPriceUpdated);
+            return BuildSyncSummary(touchedRfqs.Count, addedLines, retitled, requantified, purged, needsRepricing, lastPriceUpdated, reordered);
         }
 
         /// <summary>The same rule one step further down: what the user changed on a quote line reaches
@@ -412,17 +424,46 @@ namespace Procure.PageModels
                         else kept++;
                     }
 
+                    // A line's own currency and VAT follow the same rule: only an order line still
+                    // on the quote's old setting moves with it.
+                    if (!string.Equals(before.Currency, after.Currency, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.Equals(poLine.Currency, before.Currency, StringComparison.OrdinalIgnoreCase))
+                        {
+                            poLine.Currency = after.Currency;
+                            touched = true;
+                        }
+                        else kept++;
+                    }
+
+                    if (!string.Equals(before.VatType, after.VatType, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.Equals(poLine.VatType, before.VatType, StringComparison.OrdinalIgnoreCase))
+                        {
+                            poLine.VatType = after.VatType;
+                            touched = true;
+                        }
+                        else kept++;
+                    }
+
                     if (touched) { lines++; changed = true; }
                 }
 
                 if (!changed) continue;
 
-                // The order's money is rebuilt from its own lines, exactly as the PO wizard does it:
-                // base, then freight and other charges in, discount out, then VAT on what is left.
-                var baseAmount = po.Items.Sum(i => i.LineTotal);
-                var net = Math.Max(0m, baseAmount + (po.Freight ?? 0m) + (po.OtherCharges ?? 0m) - (po.Discount ?? 0m));
-                po.BaseAmount = baseAmount;
-                po.Value = net + (po.VatType == "5%" ? net * 0.05m : 0m);
+                // The order's money is rebuilt from its own lines by the PO wizard's rule (QuoteMath):
+                // base, then freight and other charges in, discount out, then VAT on what is left -
+                // per currency and VAT when lines carry their own. A currency the order has no rate
+                // for yet takes the quote's; an order placed at a rate keeps that rate.
+                var rates = Procure.Utilities.QuoteMath.ParseRates(rfq.Rates);
+                foreach (var r in Procure.Utilities.QuoteMath.ParseRates(po.Rates)) rates[r.Key] = r.Value;
+                // Its charges keep their own currency and VAT, and their currencies keep their rates.
+                var poLines = po.Items.Select(i => new Procure.Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType)).ToList();
+                var used = Procure.Utilities.QuoteMath.UsedCurrencies(po.Currency, poLines, po.MoneyCharges()).ToHashSet();
+                po.Rates = Procure.Utilities.QuoteMath.FormatRates(rates.Where(r => used.Contains(r.Key)).ToDictionary(r => r.Key, r => r.Value));
+                var totals = Procure.Utilities.QuoteMath.Compute(po.Currency, po.VatType, poLines, po.MoneyCharges(), rates);
+                po.BaseAmount = totals.Base;
+                po.Value = totals.Total;
 
                 touchedPos.Add(po);
             }
@@ -442,7 +483,7 @@ namespace Procure.PageModels
             return summary;
         }
 
-        private static string BuildSyncSummary(int quoteCount, int added, int retitled, int requantified, int purged, int needsRepricing, int lastPriceUpdated)
+        private static string BuildSyncSummary(int quoteCount, int added, int retitled, int requantified, int purged, int needsRepricing, int lastPriceUpdated, int reordered)
         {
             if (quoteCount == 0 && needsRepricing == 0) return string.Empty;
 
@@ -452,6 +493,7 @@ namespace Procure.PageModels
             if (retitled > 0) parts.Add(retitled == 1 ? "1 description updated" : $"{retitled} descriptions updated");
             if (purged > 0) parts.Add(purged == 1 ? "1 line removed" : $"{purged} lines removed");
             if (lastPriceUpdated > 0) parts.Add(lastPriceUpdated == 1 ? "1 last price updated" : $"{lastPriceUpdated} last prices updated");
+            if (reordered > 0) parts.Add("line order updated");
 
             var head = parts.Count == 0
                 ? string.Empty

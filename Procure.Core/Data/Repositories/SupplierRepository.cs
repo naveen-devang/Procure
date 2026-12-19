@@ -31,8 +31,11 @@ namespace Procure.Data.Repositories
         private const string Priced = "ri.IsQuoted = 1 AND COALESCE(ri.QuotedUnitPrice, 0) > 0";
         private const string NetQuote = "max(0, COALESCE(ri.QuotedUnitPrice, 0) - COALESCE(ri.Discount, 0))";
         private const string NetPoLine = "max(0, COALESCE(pi.UnitPrice, 0) - COALESCE(pi.Discount, 0))";
-        private const string RfqCurrency = "COALESCE(NULLIF(trim(r.Currency), ''), 'AED')";
+        // A quote line's currency: its own, else its RFQ's - kept on the line by triggers (v26, v30).
+        private const string RfqCurrency = "ri.QuoteCurrency";
         private const string PoCurrency = "COALESCE(NULLIF(trim(p.Currency), ''), 'AED')";
+        /// <summary>A PO line's own currency, else its PO's.</summary>
+        private const string PoLineCurrency = "COALESCE(NULLIF(trim(pi.Currency), ''), NULLIF(trim(p.Currency), ''), 'AED')";
 
         /// <summary>The item a line counts towards: its own name, or the one it was folded into.</summary>
         private static string Canonical(string name) =>
@@ -248,7 +251,7 @@ SELECT * FROM (SELECT ri.QuoteDate AS d, {NetQuote}, {RfqCurrency}, 0, COALESCE(
     WHERE lower(trim(r.Vendor)) = @K AND ri.QuoteDate >= @Since AND {Priced} AND lower(trim(ri.ItemName)) IN ({inList})
     ORDER BY d DESC LIMIT {MaxDots})
 UNION ALL
-SELECT * FROM (SELECT pi.PoDate AS d, {NetPoLine}, {PoCurrency}, 1, COALESCE(p.PoNo, ''), COALESCE(pi.Unit, '')
+SELECT * FROM (SELECT pi.PoDate AS d, {NetPoLine}, {PoLineCurrency}, 1, COALESCE(p.PoNo, ''), COALESCE(pi.Unit, '')
     FROM PurchaseOrder AS p JOIN PurchaseOrderItem AS pi ON pi.PoId = p.Id
     WHERE lower(trim(p.Vendor)) = @K AND pi.PoDate >= @Since AND pi.UnitPrice > 0 AND lower(trim(pi.ItemName)) IN ({inList})
     ORDER BY d DESC LIMIT {MaxDots});";
@@ -431,7 +434,7 @@ ORDER BY ri.QuoteDate DESC;";
             using (var cmd = connection.CreateCommand())
             {
                 cmd.CommandText = $@"
-SELECT lower(trim(p.Vendor)), trim(p.Vendor), pi.PoDate, {NetPoLine}, {PoCurrency}, COALESCE(pi.Quantity, 0), COALESCE(p.PoNo, ''), COALESCE(pi.Unit, '')
+SELECT lower(trim(p.Vendor)), trim(p.Vendor), pi.PoDate, {NetPoLine}, {PoLineCurrency}, COALESCE(pi.Quantity, 0), COALESCE(p.PoNo, ''), COALESCE(pi.Unit, '')
 FROM PurchaseOrderItem AS pi JOIN PurchaseOrder AS p ON p.Id = pi.PoId
 WHERE lower(trim(pi.ItemName)) IN ({InList(cmd, "@R", raw.Keys)}) AND trim(p.Vendor) <> ''
 ORDER BY pi.PoDate DESC;";

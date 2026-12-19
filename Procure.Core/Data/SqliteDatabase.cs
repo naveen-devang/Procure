@@ -344,6 +344,19 @@ namespace Procure.Data
             // v28: where an RFQ sits in its PR's list; filled by the v28 step in InitializeAsync.
             await EnsureColumnExistsAsync(connection, "RequestForQuotation", "SortOrder", "INTEGER NOT NULL DEFAULT 0").ConfigureAwait(false);
             await EnsureColumnExistsAsync(connection, "RfqItem", "QuoteCurrency", "TEXT NOT NULL DEFAULT 'AED'").ConfigureAwait(false);
+            // v30: a quote or PO line's own currency and VAT (NULL = the quote's), and the rates a quote
+            // or PO was priced at. Nothing to fill: existing lines follow their quote.
+            await EnsureColumnExistsAsync(connection, "RfqItem", "Currency", "TEXT").ConfigureAwait(false);
+            await EnsureColumnExistsAsync(connection, "RfqItem", "VatType", "TEXT").ConfigureAwait(false);
+            await EnsureColumnExistsAsync(connection, "PurchaseOrderItem", "Currency", "TEXT").ConfigureAwait(false);
+            await EnsureColumnExistsAsync(connection, "PurchaseOrderItem", "VatType", "TEXT").ConfigureAwait(false);
+            await EnsureColumnExistsAsync(connection, "RequestForQuotation", "Rates", "TEXT").ConfigureAwait(false);
+            await EnsureColumnExistsAsync(connection, "PurchaseOrder", "Rates", "TEXT").ConfigureAwait(false);
+            // v31: freight, other charges and discount in their own currency and VAT (NULL = the quote's
+            // or PO's). Nothing to fill: existing charges follow their quote.
+            foreach (var table in new[] { "RequestForQuotation", "PurchaseOrder" })
+                foreach (var column in new[] { "FreightCurrency", "FreightVatType", "OtherChargesCurrency", "OtherChargesVatType", "DiscountCurrency", "DiscountVatType" })
+                    await EnsureColumnExistsAsync(connection, table, column, "TEXT").ConfigureAwait(false);
             await EnsureColumnExistsAsync(connection, "VendorContact", "Person", "TEXT NOT NULL DEFAULT ''").ConfigureAwait(false);
             await EnsureColumnExistsAsync(connection, "VendorContact", "Phone", "TEXT NOT NULL DEFAULT ''").ConfigureAwait(false);
             // "Preferred", "Avoid" or empty.

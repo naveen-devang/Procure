@@ -35,6 +35,12 @@ namespace Procure.Models
         [ObservableProperty]
         public partial string CombinedPrs { get; set; } = string.Empty;
 
+        /// <summary>Same as <see cref="RequestForQuotation.Rates"/>: copied from the quote the PO was raised
+        /// from; empty when every line is in the PO's currency.</summary>
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(FormattedValue))]
+        public partial string Rates { get; set; } = string.Empty;
+
         [ObservableProperty]
         public partial decimal? BaseAmount { get; set; }
 
@@ -49,6 +55,18 @@ namespace Procure.Models
 
         [ObservableProperty]
         public partial string VatType { get; set; } = "5%";
+
+        // Each charge's own currency and VAT, as on the quote; null follows the PO's.
+        [ObservableProperty] public partial string? FreightCurrency { get; set; }
+        [ObservableProperty] public partial string? FreightVatType { get; set; }
+        [ObservableProperty] public partial string? OtherChargesCurrency { get; set; }
+        [ObservableProperty] public partial string? OtherChargesVatType { get; set; }
+        [ObservableProperty] public partial string? DiscountCurrency { get; set; }
+        [ObservableProperty] public partial string? DiscountVatType { get; set; }
+
+        public System.Collections.Generic.IReadOnlyList<Procure.Utilities.MoneyLine> MoneyCharges() => Procure.Utilities.QuoteMath.Charges(
+            Freight ?? 0m, FreightCurrency, FreightVatType, OtherCharges ?? 0m, OtherChargesCurrency, OtherChargesVatType,
+            Discount ?? 0m, DiscountCurrency, DiscountVatType);
 
         // Transport details, Raw Material POs only. Deliberately never folded into Value/BaseAmount -
         // haulage is tracked here so it shows next to the PO, not inside its total.
@@ -89,7 +107,9 @@ namespace Procure.Models
         public bool HasTransportDetails => TransportRatePerUnit.HasValue || TransportTotal.HasValue
             || !string.IsNullOrWhiteSpace(TransportContractNumber) || !string.IsNullOrWhiteSpace(TransporterName);
 
-        public string FormattedValue => Procure.Utilities.MoneyFormat.Format(Currency, Value);
+        /// <summary>"≈ " in front when some lines are in another currency: Value is then their total converted
+        /// at the saved rates.</summary>
+        public string FormattedValue => (string.IsNullOrEmpty(Rates) ? string.Empty : "≈ ") + Procure.Utilities.MoneyFormat.Format(Currency, Value);
 
         /// <summary>Re-raises the computed labels on this order. The scalar fields notify themselves,
         /// but the ones derived from Items do not - so a PR edit that changed the order's lines left

@@ -50,6 +50,20 @@ public sealed partial class AddPoModal : UserControl
         }
     }
 
+    private void LineTaxMenu_Opening(object sender, object e)
+    {
+        if (sender is not MenuFlyout menu || menu.Target?.DataContext is not PoRfqItemSelection line || Vm is not { } vm) return;
+        var card = vm.PoRfqSelections?.FirstOrDefault(c => c.Items?.Contains(line) == true);
+        if (card is null) return;
+        LineTaxMenu.Fill(menu, line.Currency, line.VatType, card.Currency, card.VatType, vm.AvailableCurrencies,
+            cur => line.Currency = cur, vat => line.VatType = vat);
+    }
+
+    private void ChargeTaxMenu_Opening(object sender, object e)
+    {
+        if (Vm is { } vm) LineTaxMenu.FillCharge(sender, vm.AvailableCurrencies);
+    }
+
     private void RemoveLine_Click(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.DataContext is PoRfqItemSelection line)

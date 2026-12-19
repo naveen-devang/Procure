@@ -10,6 +10,7 @@ public sealed partial class BatchCreateModal : UserControl
     public BatchCreateModal()
     {
         InitializeComponent();
+        PrLineList.EnableKeyboardMove(ItemList);
         Loaded += (_, _) => Procure.App.Platform.FocusOnOpen.Apply(FirstField);   // x:Load builds this modal on every open
     }
 

@@ -294,16 +294,38 @@ namespace Procure.Models
             {
                 if (IsSelected && QuotedUnitPrice.HasValue && QuotedUnitPrice.Value > 0)
                 {
-                    return LineTotal.ToString("N2", CultureInfo.InvariantCulture);
+                    // A line in its own currency says so; the others are in the card's.
+                    var total = LineTotal.ToString("N2", CultureInfo.InvariantCulture);
+                    return string.IsNullOrWhiteSpace(Currency) ? total : $"{Procure.Utilities.QuoteMath.Cur(Currency)} {total}";
                 }
                 return "-";
             }
         }
 
+        /// <summary>"USD · RC" where this line differs from its card; empty when it follows.</summary>
+        public string TagText => Procure.Utilities.QuoteMath.Tag(Currency, VatType);
+
+        public bool HasOverride => TagText.Length > 0;
+
         public Action? OnPriceOrSelectionChanged { get; set; }
 
         partial void OnIsSelectedChanged(bool value) => OnPriceOrSelectionChanged?.Invoke();
         partial void OnQuotedUnitPriceChanged(decimal? value) => OnPriceOrSelectionChanged?.Invoke();
+
+        /// <summary>This line's own currency and VAT; null means the card's (see QuoteMath).</summary>
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(TagText))]
+        [NotifyPropertyChangedFor(nameof(HasOverride))]
+        [NotifyPropertyChangedFor(nameof(FormattedLineTotal))]
+        public partial string? Currency { get; set; }
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(TagText))]
+        [NotifyPropertyChangedFor(nameof(HasOverride))]
+        public partial string? VatType { get; set; }
+
+        partial void OnCurrencyChanged(string? value) => OnPriceOrSelectionChanged?.Invoke();
+        partial void OnVatTypeChanged(string? value) => OnPriceOrSelectionChanged?.Invoke();
         partial void OnDiscountChanged(decimal? value) => OnPriceOrSelectionChanged?.Invoke();
         partial void OnQuantityChanged(decimal value) => OnPriceOrSelectionChanged?.Invoke();
     }
@@ -514,6 +536,24 @@ namespace Procure.Models
             }
         }
 
+        /// <summary>Freight, other charges and the discount's own currency and VAT, from the quote (or the PO).</summary>
+        public ChargeTag FreightTag { get; } = new() { Name = "Freight" };
+        public ChargeTag OtherTag { get; } = new() { Name = "Other Charges" };
+        public ChargeTag DiscountTag { get; } = new() { Name = "Total Discount" };
+
+        private void LoadChargeTags(string? freightCur, string? freightVat, string? otherCur, string? otherVat, string? discountCur, string? discountVat)
+        {
+            FreightTag.Load(Currency, VatType, freightCur, freightVat);
+            OtherTag.Load(Currency, VatType, otherCur, otherVat);
+            DiscountTag.Load(Currency, VatType, discountCur, discountVat);
+            foreach (var tag in new[] { FreightTag, OtherTag, DiscountTag }) tag.Changed = NotifyCalculationsChanged;
+        }
+
+        private IReadOnlyList<Procure.Utilities.MoneyLine> ChargeMoney => Procure.Utilities.QuoteMath.Charges(
+            FreightAmount, FreightTag.Currency, FreightTag.VatType,
+            OtherChargesAmount, OtherTag.Currency, OtherTag.VatType,
+            OverallDiscountAmount, DiscountTag.Currency, DiscountTag.VatType);
+
         partial void OnFreightChanged(decimal? value) => NotifyCalculationsChanged();
         partial void OnOtherChargesChanged(decimal? value) => NotifyCalculationsChanged();
         partial void OnOverallDiscountChanged(decimal? value) => NotifyCalculationsChanged();
@@ -530,6 +570,8 @@ namespace Procure.Models
                 return;
             }
             _lastValidVatType = value;
+            // A charge whose own VAT this now is follows the card.
+            foreach (var tag in new[] { FreightTag, OtherTag, DiscountTag }) tag.Follow(Currency, value);
             NotifyCalculationsChanged();
         }
 
@@ -561,7 +603,91 @@ namespace Procure.Models
             }
         }
 
-        public decimal BaseAmount
+        /// <summary>Rates the card converts foreign lines at: the quote's, or the PO's when editing one
+        /// (see <see cref="RequestForQuotation.Rates"/>).</summary>
+        [ObservableProperty]
+        public partial string Rates { get; set; } = string.Empty;
+
+        partial void OnRatesChanged(string value) => NotifyCalculationsChanged();
+
+        /// <summary>"1 USD = [3.6725] AED": one row per currency the selected lines use besides the card's,
+        /// seeded from the quote's rate, else Settings'. What the user types here wins.</summary>
+        public System.Collections.ObjectModel.ObservableCollection<QuoteRateRow> RateRows { get; } = new();
+
+        /// <summary>Rates come from the quote or Settings unseen; a box shows only for one Settings has no rate for.</summary>
+        public bool ShowRateBoxes => RateRows.Any(r => r.NeedsEntry);
+
+        private string? _localCurrency;
+        private IReadOnlyDictionary<string, decimal> _settingsRates = new Dictionary<string, decimal>();
+        private bool _syncingRates;
+
+        /// <summary>Gives the card Settings' rates for currencies its quote had none for, and rebuilds the rows.</summary>
+        public void UseSettingsRates(string? localCurrency, IReadOnlyDictionary<string, decimal> settingsToLocal)
+        {
+            _localCurrency = localCurrency;
+            _settingsRates = settingsToLocal;
+            RateRows.Clear();
+            NotifyCalculationsChanged();
+        }
+
+        private void SyncRateRows()
+        {
+            if (_syncingRates || Items is null) return;
+            _syncingRates = true;
+            try
+            {
+                Procure.Utilities.QuoteMath.SyncRateRows(RateRows, Currency,
+                    Procure.Utilities.QuoteMath.UsedCurrencies(Currency, SelectedMoney, ChargeMoney), _localCurrency, _settingsRates,
+                    Procure.Utilities.QuoteMath.ParseRates(Rates));
+                foreach (var row in RateRows)
+                {
+                    row.PropertyChanged -= OnRateRowChanged;
+                    row.PropertyChanged += OnRateRowChanged;
+                }
+            }
+            finally { _syncingRates = false; }
+        }
+
+        private void OnRateRowChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName == nameof(QuoteRateRow.Rate)) NotifyCalculationsChanged();
+        }
+
+        /// <summary>The quote's (or PO's) saved rates, overlaid by the rows; a row left empty is missing.</summary>
+        private IReadOnlyDictionary<string, decimal>? RateTable
+        {
+            get
+            {
+                var table = Procure.Utilities.QuoteMath.ParseRates(Rates);
+                foreach (var row in RateRows)
+                {
+                    if (row.Rate is > 0m) table[row.Currency] = row.Rate.Value;
+                    else table.Remove(row.Currency);
+                }
+                return table.Count == 0 ? null : table;
+            }
+        }
+
+        /// <summary>The selected lines as money, each in its own currency and VAT.</summary>
+        private List<Procure.Utilities.MoneyLine> SelectedMoney =>
+            (Items ?? new()).Where(i => i.IsSelected).Select(i => new Procure.Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType)).ToList();
+
+        /// <summary>Selected lines that differ from the card in currency or VAT. The base is then worked out
+        /// from them; a typed base could not say which currency or VAT each part of it is in. A charge in
+        /// its own currency or VAT does not: it is never part of the base.</summary>
+        public bool IsMixed => HasItems && Procure.Utilities.QuoteMath.Compute(Currency, VatType, SelectedMoney,
+            Array.Empty<Procure.Utilities.MoneyLine>(), RateTable).IsMixed;
+
+        public bool IsBaseEditable => !IsMixed;
+
+        public bool HasForeignLines => Totals.HasForeignLines;
+
+        /// <summary>The card's money, by the one rule (QuoteMath). Unmixed, the base is the box the user
+        /// can type over, exactly as before; the charges are in their own currency and VAT either way.</summary>
+        public Procure.Utilities.QuoteTotals Totals => Procure.Utilities.QuoteMath.Compute(Currency, VatType,
+            IsMixed ? SelectedMoney : new List<Procure.Utilities.MoneyLine> { new(UnmixedBase, null, null) }, ChargeMoney, RateTable);
+
+        private decimal UnmixedBase
         {
             get
             {
@@ -577,31 +703,62 @@ namespace Procure.Models
             }
         }
 
+        public decimal BaseAmount => IsMixed ? Totals.Base : UnmixedBase;
+
+        /// <summary>What a "%" typed in the discount box is a % of: the base, or the lines in the discount's own currency and VAT.</summary>
+        public decimal DiscountPercentBase => DiscountTag.HasOverride
+            ? Procure.Utilities.QuoteMath.GroupLines(IsMixed ? SelectedMoney : new List<Procure.Utilities.MoneyLine> { new(UnmixedBase, null, null) },
+                DiscountTag.Currency, DiscountTag.VatType, Currency, VatType)
+            : BaseAmount;
+
         public decimal FreightAmount => Freight ?? 0m;
         public decimal OtherChargesAmount => OtherCharges ?? 0m;
         public decimal OverallDiscountAmount => OverallDiscount ?? 0m;
 
-        public decimal NetTaxableAmount => Math.Max(0m, (BaseAmount + FreightAmount + OtherChargesAmount) - OverallDiscountAmount);
+        public decimal NetTaxableAmount => Totals.Taxable;
 
-        public decimal EffectiveVatAmount => (VatType == "5%") ? NetTaxableAmount * 0.05m : 0m;
+        public decimal EffectiveVatAmount => Totals.Vat;
 
-        public decimal DisplayTotalAmount => NetTaxableAmount + EffectiveVatAmount;
+        public decimal DisplayTotalAmount => Totals.Total;
+
+        /// <summary>"AED 10,800.00 + USD 2,480.00" when the order is paid in more than one currency.</summary>
+        public string PayText => Totals.PayText;
+
+        public bool HasPayText => PayText.Length > 0;
+
+        /// <summary>The rates the PO saves: only for currencies its selected lines use.</summary>
+        public string UsedRatesText
+        {
+            get
+            {
+                var table = RateTable;
+                if (table is null) return string.Empty;
+                var used = Procure.Utilities.QuoteMath.UsedCurrencies(Currency, SelectedMoney, ChargeMoney).ToHashSet();
+                return Procure.Utilities.QuoteMath.FormatRates(table.Where(r => used.Contains(Procure.Utilities.QuoteMath.Cur(r.Key)))
+                    .ToDictionary(r => r.Key, r => r.Value));
+            }
+        }
+
+        private string Approx => HasForeignLines ? "≈ " : string.Empty;
 
         public string FormattedDisplayAmount
         {
             get
             {
                 var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return $"{cur} {DisplayTotalAmount:N2}";
+                return $"{Approx}{cur} {DisplayTotalAmount:N2}";
             }
         }
+
+        /// <summary>The base the read-only box shows while the lines differ in currency or VAT.</summary>
+        public string FormattedBaseInput => BaseAmount.ToString("N2", CultureInfo.InvariantCulture);
 
         public string FormattedBaseAmount
         {
             get
             {
                 var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return $"{cur} {BaseAmount:N2}";
+                return $"{Approx}{cur} {BaseAmount:N2}";
             }
         }
 
@@ -610,7 +767,7 @@ namespace Procure.Models
             get
             {
                 var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return $"{cur} {EffectiveVatAmount:N2}";
+                return $"{Approx}{cur} {EffectiveVatAmount:N2}";
             }
         }
 
@@ -632,9 +789,11 @@ namespace Procure.Models
             Vendor = rfq.Vendor ?? string.Empty;
             Currency = string.IsNullOrWhiteSpace(rfq.Currency) ? "AED" : rfq.Currency;
             VatType = string.IsNullOrWhiteSpace(rfq.VatType) ? "5%" : rfq.VatType;
+            Rates = rfq.Rates ?? string.Empty;
             Freight = rfq.Freight;
             OtherCharges = rfq.OtherCharges;
             OverallDiscount = rfq.Discount;
+            LoadChargeTags(rfq.FreightCurrency, rfq.FreightVatType, rfq.OtherChargesCurrency, rfq.OtherChargesVatType, rfq.DiscountCurrency, rfq.DiscountVatType);
             IsRawMaterial = IsTransportType(pr?.PrType);
 
             // One resolution pass for the whole quote, so two lines naming the same item claim two
@@ -672,6 +831,8 @@ namespace Procure.Models
                         QuotedUnitPrice = rfqItem.QuotedUnitPrice,
                         Discount = rfqItem.Discount,
                         LastPrice = rfqItem.LastPrice,
+                        Currency = rfqItem.Currency,
+                        VatType = rfqItem.VatType,
                         OnPriceOrSelectionChanged = OnItemSelectionOrPriceChanged
                     };
                     Items.Add(itemSelection);
@@ -737,9 +898,22 @@ namespace Procure.Models
             Vendor = existingPo.Vendor;
             Currency = string.IsNullOrWhiteSpace(existingPo.Currency) ? "AED" : existingPo.Currency;
             VatType = string.IsNullOrWhiteSpace(existingPo.VatType) ? (linkedRfq?.VatType ?? "5%") : existingPo.VatType;
+            // The PO's own rates, with the quote's filling any currency the PO never saved one for. Before the
+            // charges: a charge in another currency makes its rate row at once, and the row takes the saved rate.
+            var rates = Procure.Utilities.QuoteMath.ParseRates(linkedRfq?.Rates);
+            foreach (var r in Procure.Utilities.QuoteMath.ParseRates(existingPo.Rates)) rates[r.Key] = r.Value;
+            Rates = Procure.Utilities.QuoteMath.FormatRates(rates);
             Freight = existingPo.Freight ?? linkedRfq?.Freight;
             OtherCharges = existingPo.OtherCharges ?? linkedRfq?.OtherCharges;
             OverallDiscount = existingPo.Discount ?? linkedRfq?.Discount;
+            // A charge the PO took from its quote takes the quote's currency and VAT with it.
+            LoadChargeTags(
+                existingPo.Freight.HasValue ? existingPo.FreightCurrency : linkedRfq?.FreightCurrency,
+                existingPo.Freight.HasValue ? existingPo.FreightVatType : linkedRfq?.FreightVatType,
+                existingPo.OtherCharges.HasValue ? existingPo.OtherChargesCurrency : linkedRfq?.OtherChargesCurrency,
+                existingPo.OtherCharges.HasValue ? existingPo.OtherChargesVatType : linkedRfq?.OtherChargesVatType,
+                existingPo.Discount.HasValue ? existingPo.DiscountCurrency : linkedRfq?.DiscountCurrency,
+                existingPo.Discount.HasValue ? existingPo.DiscountVatType : linkedRfq?.DiscountVatType);
             CustomBaseAmount = existingPo.BaseAmount;
             // pr is a required argument here (unlike the RFQ constructor's optional one) and the
             // body below indexes into it, so the null-conditional was only ever confusing the
@@ -779,6 +953,8 @@ namespace Procure.Models
                         IsSelected = true,
                         QuotedUnitPrice = poItem.UnitPrice,
                         Discount = poItem.Discount,
+                        Currency = poItem.Currency,
+                        VatType = poItem.VatType,
                         OnPriceOrSelectionChanged = OnItemSelectionOrPriceChanged
                     };
 
@@ -831,6 +1007,8 @@ namespace Procure.Models
                                 QuotedUnitPrice = rfqItem?.QuotedUnitPrice,
                                 Discount = rfqItem?.Discount,
                                 LastPrice = rfqItem?.LastPrice,
+                                Currency = rfqItem?.Currency,
+                                VatType = rfqItem?.VatType,
                                 OnPriceOrSelectionChanged = OnItemSelectionOrPriceChanged
                             };
                             Items.Add(unselectedItem);
@@ -868,6 +1046,8 @@ namespace Procure.Models
                         QuotedUnitPrice = rfqItem.QuotedUnitPrice,
                         Discount = rfqItem.Discount,
                         LastPrice = rfqItem.LastPrice,
+                        Currency = rfqItem.Currency,
+                        VatType = rfqItem.VatType,
                         OnPriceOrSelectionChanged = OnItemSelectionOrPriceChanged
                     };
                     Items.Add(itemSelection);
@@ -917,7 +1097,11 @@ namespace Procure.Models
 
         public void NotifyCalculationsChanged()
         {
+            SyncRateRows();
+            OnPropertyChanged(nameof(ShowRateBoxes));
+            OnPropertyChanged(nameof(FormattedBaseInput));
             OnPropertyChanged(nameof(BaseAmount));
+            OnPropertyChanged(nameof(DiscountPercentBase));
             OnPropertyChanged(nameof(FreightAmount));
             OnPropertyChanged(nameof(OtherChargesAmount));
             OnPropertyChanged(nameof(OverallDiscountAmount));
@@ -927,6 +1111,11 @@ namespace Procure.Models
             OnPropertyChanged(nameof(FormattedDisplayAmount));
             OnPropertyChanged(nameof(FormattedBaseAmount));
             OnPropertyChanged(nameof(FormattedVatAmount));
+            OnPropertyChanged(nameof(IsMixed));
+            OnPropertyChanged(nameof(IsBaseEditable));
+            OnPropertyChanged(nameof(HasForeignLines));
+            OnPropertyChanged(nameof(PayText));
+            OnPropertyChanged(nameof(HasPayText));
             OnPropertyChanged(nameof(TransportTotal));
             OnPropertyChanged(nameof(FormattedTransportTotal));
             OnPropertyChanged(nameof(UnallocatedLineCount));

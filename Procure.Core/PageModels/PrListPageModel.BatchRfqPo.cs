@@ -102,8 +102,8 @@ namespace Procure.PageModels
         partial void OnBatchRfqFreightChanged(decimal? value) => RecalculateBatchRfqTotals();
         partial void OnBatchRfqOtherChargesChanged(decimal? value) => RecalculateBatchRfqTotals();
         partial void OnBatchRfqDiscountChanged(decimal? value) => RecalculateBatchRfqTotals();
-        partial void OnBatchRfqVatTypeChanged(string value) { RecalculateBatchRfqTotals(); MarkBatchRfqTermTouched(nameof(BatchRfqVatType)); }
-        partial void OnBatchRfqCurrencyChanged(string value) { RecalculateBatchRfqTotals(); MarkBatchRfqTermTouched(nameof(BatchRfqCurrency)); }
+        partial void OnBatchRfqVatTypeChanged(string value) { FollowBatchRfqDefaults(); RecalculateBatchRfqTotals(); MarkBatchRfqTermTouched(nameof(BatchRfqVatType)); }
+        partial void OnBatchRfqCurrencyChanged(string value) { FollowBatchRfqDefaults(); RecalculateBatchRfqTotals(); MarkBatchRfqTermTouched(nameof(BatchRfqCurrency)); }
 
         // Batch Combined PO modal state
         [ObservableProperty]
@@ -126,47 +126,63 @@ namespace Procure.PageModels
 
         // ================= BATCH SHARED RFQ OPERATIONS =================
 
+        private bool _inBatchRfqRecalc;
+
         public void RecalculateBatchRfqTotals()
         {
+            // Syncing the rate rows can write a rate, whose change asks for this again.
+            if (_inBatchRfqRecalc) return;
+            _inBatchRfqRecalc = true;
+            try { RecalculateBatchRfqTotalsCore(); }
+            finally { _inBatchRfqRecalc = false; }
+        }
+
+        private void RecalculateBatchRfqTotalsCore()
+        {
+            var cur = string.IsNullOrWhiteSpace(BatchRfqCurrency) ? "AED" : BatchRfqCurrency;
+            var vatType = string.IsNullOrWhiteSpace(BatchRfqVatType) ? "5%" : BatchRfqVatType;
+            foreach (var tag in BatchRfqChargeTags) { tag.MainCurrency = QuoteMath.Cur(cur); tag.MainVat = QuoteMath.Vat(vatType); }
+            var charges = BatchRfqCharges();
+            SyncBatchRfqRates(QuotedMoney(BatchEditingRfqItems), charges);
+            var rates = QuoteMath.RateTable(BatchRfqRates);
+
+            // The lines when any is priced (each in its own currency and VAT); otherwise the lump sum.
+            IEnumerable<MoneyLine> lines = new[] { new MoneyLine(BatchRfqQuoteAmount ?? 0m, null, null) };
             if (BatchEditingRfqItems != null && BatchEditingRfqItems.Count > 0)
             {
-                var quotedSum = BatchEditingRfqItems.Where(i => i.IsQuoted).Sum(i => i.LineTotal);
-                if (quotedSum > 0)
+                var quoted = BatchEditingRfqItems.Where(i => i.IsQuoted).ToList();
+                if (quoted.Any(i => i.LineTotal > 0))
                 {
-                    CalculatedBatchRfqBaseTotal = quotedSum;
+                    lines = quoted.Select(i => new MoneyLine(i.LineTotal, i.Currency, i.VatType)).ToList();
+                    var itemsBase = Math.Round(QuoteMath.Compute(cur, vatType, lines, 0m, 0m, 0m, rates).Base, 2);
                     _syncingBatchRfqQuoteAmount = true;
-                    BatchRfqQuoteAmount = quotedSum;
+                    BatchRfqQuoteAmount = itemsBase;
                     _syncingBatchRfqQuoteAmount = false;
                     _batchRfqQuoteAmountAutoSynced = true;
                 }
                 else if (_batchRfqQuoteAmountAutoSynced)
                 {
-                    CalculatedBatchRfqBaseTotal = 0m;
                     _syncingBatchRfqQuoteAmount = true;
                     BatchRfqQuoteAmount = null;
                     _syncingBatchRfqQuoteAmount = false;
                     _batchRfqQuoteAmountAutoSynced = false;
-                }
-                else
-                {
-                    CalculatedBatchRfqBaseTotal = BatchRfqQuoteAmount ?? 0m;
+                    lines = new[] { new MoneyLine(0m, null, null) };
                 }
             }
-            else
-            {
-                CalculatedBatchRfqBaseTotal = BatchRfqQuoteAmount ?? 0m;
-            }
 
-            var freight = BatchRfqFreight ?? 0m;
-            var otherCharges = BatchRfqOtherCharges ?? 0m;
-            var discount = BatchRfqDiscount ?? 0m;
-            var netTaxable = Math.Max(0m, (CalculatedBatchRfqBaseTotal + freight + otherCharges) - discount);
-            var vatType = string.IsNullOrWhiteSpace(BatchRfqVatType) ? "5%" : BatchRfqVatType;
-            CalculatedBatchRfqVatAmount = (vatType == "5%") ? netTaxable * 0.05m : 0m;
-            CalculatedBatchRfqGrandTotal = netTaxable + CalculatedBatchRfqVatAmount;
-
-            var cur = string.IsNullOrWhiteSpace(BatchRfqCurrency) ? "AED" : BatchRfqCurrency;
-            FormattedCalculatedBatchRfqGrandTotal = $"{cur} {CalculatedBatchRfqGrandTotal:N2}";
+            var t = QuoteMath.Compute(cur, vatType, lines, charges, rates);
+            CalculatedBatchRfqBaseTotal = t.Base;
+            BatchRfqDiscountPercentBase = BatchRfqDiscountTag.HasOverride
+                ? QuoteMath.GroupLines(lines, BatchRfqDiscountTag.Currency, BatchRfqDiscountTag.VatType, cur, vatType)
+                : t.Base;
+            HasBatchRfqUnusedDiscount = t.UnusedDiscount >= 0.005m;
+            BatchRfqUnusedDiscount = HasBatchRfqUnusedDiscount ? UnusedDiscountText(t, cur) : string.Empty;
+            CalculatedBatchRfqVatAmount = t.Vat;
+            CalculatedBatchRfqGrandTotal = t.Total;
+            FormattedCalculatedBatchRfqGrandTotal = $"{(t.HasForeignLines ? "≈ " : string.Empty)}{cur} {t.Total:N2}";
+            BatchRfqVatText = t.HasMixedVat && t.RcVat > 0m ? $"VAT: {t.Vat:N2} · Reverse charge: ({t.RcVat:N2})" : $"VAT: {t.Vat:N2}";
+            BatchRfqPay = t.PayText.Length > 0 ? "Pay the vendor " + t.PayText : string.Empty;
+            HasBatchRfqPay = t.PayText.Length > 0;
             HasBatchEditingRfqItems = BatchEditingRfqItems != null && BatchEditingRfqItems.Count > 0;
             OnPropertyChanged(nameof(AllBatchRfqItemsSelected));
         }
@@ -175,12 +191,22 @@ namespace Procure.PageModels
 
         private void OnBatchEditingRfqItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
         {
+            // "850 aed" typed on an AED quote is no exception: the line follows the quote.
+            if (e.PropertyName == nameof(RfqItem.Currency) && sender is RfqItem { Currency: { } lineCurrency } line
+                && QuoteMath.Override(lineCurrency, BatchRfqCurrency) is null)
+            {
+                line.Currency = null;   // raises this again, which re-totals
+                return;
+            }
+
             // LineTotal is only a companion notification of the four source properties below;
             // matching it too ran the recalc twice for every edit.
             if (e.PropertyName == nameof(RfqItem.IsQuoted) ||
                 e.PropertyName == nameof(RfqItem.QuotedUnitPrice) ||
                 e.PropertyName == nameof(RfqItem.Discount) ||
-                e.PropertyName == nameof(RfqItem.Quantity))
+                e.PropertyName == nameof(RfqItem.Quantity) ||
+                e.PropertyName == nameof(RfqItem.Currency) ||
+                e.PropertyName == nameof(RfqItem.VatType))
             {
                 RecalculateBatchRfqTotals();
             }
@@ -303,6 +329,9 @@ namespace Procure.PageModels
                 if (row.HasUnitPrice)
                 {
                     targetItem.QuotedUnitPrice = row.UnitPrice;
+                    // "1240 USD" pasted: the line is in USD (same as the quote's: follows it).
+                    if (row.UnitPriceCurrency is { } pastedCurrency)
+                        targetItem.Currency = QuoteMath.Override(pastedCurrency, BatchRfqCurrency);
                     // Blank pasted cell explicitly un-quotes the row (keeps column alignment).
                     targetItem.IsQuoted = row.UnitPrice.HasValue;
                 }
@@ -359,12 +388,14 @@ namespace Procure.PageModels
             BatchRfqDeliveryLeadTime = string.Empty;
             BatchRfqWarranty = string.Empty;
             BatchRfqTechnicalApproval = TechnicalApprovalNotSet;
+            LoadBatchRfqChargeTags();
             ResetBatchRfqTermsTouched();   // the defaults above are the form's, not the user's
 
             foreach (var item in BatchEditingRfqItems)
                 item.PropertyChanged -= OnBatchEditingRfqItemPropertyChanged;
 
             BatchEditingRfqItems.Clear();
+            BatchRfqRates.Clear();
 
             // Consolidate line items from all selected PRs
             int sort = 0;
@@ -428,9 +459,18 @@ namespace Procure.PageModels
                 return;
             }
 
+            // A line in another currency cannot be totalled without its rate.
+            if (MissingRateMessage(BatchRfqRates) is { } rateMessage)
+            {
+                await _dialogs.DisplayAlertAsync("Exchange Rate", rateMessage, "OK");
+                return;
+            }
+
             var selected = _loadedPrs.Where(p => p.IsSelected).ToList();
             await EnsureHydratedAsync(selected);   // the selection comes from the board, so it is shallow
             if (selected.Count == 0) return;
+
+            CollapseLineOverrides(BatchEditingRfqItems, string.IsNullOrWhiteSpace(BatchRfqCurrency) ? "AED" : BatchRfqCurrency.Trim(), BatchRfqVatType);
 
             try
             {
@@ -450,6 +490,10 @@ namespace Procure.PageModels
                     DeliveryLeadTime = BatchRfqDeliveryLeadTime?.Trim() ?? string.Empty,
                     Warranty = BatchRfqWarranty?.Trim() ?? string.Empty,
                     TechnicalApproval = StoredApproval(BatchRfqTechnicalApproval),
+                    Rates = QuoteMath.FormatRates(QuoteMath.RateTable(BatchRfqRates)),
+                    FreightCurrency = BatchRfqFreightTag.Currency, FreightVatType = BatchRfqFreightTag.VatType,
+                    OtherChargesCurrency = BatchRfqOtherTag.Currency, OtherChargesVatType = BatchRfqOtherTag.VatType,
+                    DiscountCurrency = BatchRfqDiscountTag.Currency, DiscountVatType = BatchRfqDiscountTag.VatType,
                     SentDate = DateTime.Today
                 };
 

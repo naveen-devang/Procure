@@ -89,7 +89,7 @@ LIMIT @Take OFFSET @Skip;";
             using (var cmd = connection.CreateCommand())
             {
                 cmd.CommandText = @"
-SELECT Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, Discount, SortOrder
+SELECT Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, Discount, SortOrder, Rates, " + ChargeColumns + @"
 FROM RequestForQuotation" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
 
                 using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
@@ -124,6 +124,13 @@ FROM RequestForQuotation" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
                         TechnicalApproval = reader.IsDBNull(17) ? string.Empty : reader.GetString(17),
                         Discount = reader.IsDBNull(18) ? null : reader.GetDecimal(18),
                         SortOrder = reader.GetInt32(19),
+                        Rates = reader.IsDBNull(20) ? string.Empty : reader.GetString(20),
+                        FreightCurrency = reader.IsDBNull(21) ? null : reader.GetString(21),
+                        FreightVatType = reader.IsDBNull(22) ? null : reader.GetString(22),
+                        OtherChargesCurrency = reader.IsDBNull(23) ? null : reader.GetString(23),
+                        OtherChargesVatType = reader.IsDBNull(24) ? null : reader.GetString(24),
+                        DiscountCurrency = reader.IsDBNull(25) ? null : reader.GetString(25),
+                        DiscountVatType = reader.IsDBNull(26) ? null : reader.GetString(26),
                     };
 
                     rfq.ItemsLoaded = includeLineItems;
@@ -148,7 +155,7 @@ FROM RequestForQuotation" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
             using (var cmd = connection.CreateCommand())
             {
                 cmd.CommandText = @"
-SELECT Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Notes, SortOrder, Discount, LastPrice, PriceNote, LastPriceCurrency
+SELECT Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Notes, SortOrder, Discount, LastPrice, PriceNote, LastPriceCurrency, Currency, VatType
 FROM RfqItem" + Scope(cmd, "RfqId", "@Rfq", scoped ? rfqById.Keys : null) + @"
 ORDER BY SortOrder ASC;";
 
@@ -173,7 +180,9 @@ ORDER BY SortOrder ASC;";
                             Discount = reader.IsDBNull(10) ? null : (decimal)reader.GetDouble(10),
                             LastPrice = reader.IsDBNull(11) ? null : (decimal)reader.GetDouble(11),
                             PriceNote = reader.IsDBNull(12) ? string.Empty : reader.GetString(12),
-                            LastPriceCurrency = reader.IsDBNull(13) ? null : reader.GetString(13)
+                            LastPriceCurrency = reader.IsDBNull(13) ? null : reader.GetString(13),
+                            Currency = reader.IsDBNull(14) ? null : reader.GetString(14),
+                            VatType = reader.IsDBNull(15) ? null : reader.GetString(15)
                         });
                     }
                 }
@@ -235,7 +244,7 @@ ORDER BY SortOrder ASC;";
             using (var cmd = connection.CreateCommand())
             {
                 cmd.CommandText = @"
-SELECT Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType, TransportContractNumber, TransporterName, TransportRatePerUnit, TransportTotal, TransportMode
+SELECT Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType, TransportContractNumber, TransporterName, TransportRatePerUnit, TransportTotal, TransportMode, Rates, " + ChargeColumns + @"
 FROM PurchaseOrder" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
 
                 using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
@@ -270,6 +279,13 @@ FROM PurchaseOrder" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
                         TransportRatePerUnit = (reader.FieldCount > 17 && !reader.IsDBNull(17)) ? (decimal?)reader.GetDouble(17) : null,
                         TransportTotal = (reader.FieldCount > 18 && !reader.IsDBNull(18)) ? (decimal?)reader.GetDouble(18) : null,
                         TransportMode = (reader.FieldCount > 19 && !reader.IsDBNull(19)) ? reader.GetString(19) : TransportModes.Order,
+                        Rates = reader.IsDBNull(20) ? string.Empty : reader.GetString(20),
+                        FreightCurrency = reader.IsDBNull(21) ? null : reader.GetString(21),
+                        FreightVatType = reader.IsDBNull(22) ? null : reader.GetString(22),
+                        OtherChargesCurrency = reader.IsDBNull(23) ? null : reader.GetString(23),
+                        OtherChargesVatType = reader.IsDBNull(24) ? null : reader.GetString(24),
+                        DiscountCurrency = reader.IsDBNull(25) ? null : reader.GetString(25),
+                        DiscountVatType = reader.IsDBNull(26) ? null : reader.GetString(26),
                         ItemsLoaded = includeLineItems
                     });
                 }
@@ -282,7 +298,7 @@ FROM PurchaseOrder" + Scope(cmd, "PrId", "@Pr", prIds) + ";";
             using (var cmd = connection.CreateCommand())
             {
                 cmd.CommandText = @"
-SELECT Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder
+SELECT Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder, Currency, VatType
 FROM PurchaseOrderItem" + Scope(cmd, "PoId", "@Po", scoped ? poDict.Values.SelectMany(l => l).Select(o => o.Id).ToList() : null) + @"
 ORDER BY SortOrder ASC;";
                 using var reader = await cmd.ExecuteReaderAsync().ConfigureAwait(false);
@@ -306,7 +322,9 @@ ORDER BY SortOrder ASC;";
                         Unit = reader.IsDBNull(6) ? "pcs" : reader.GetString(6),
                         UnitPrice = reader.IsDBNull(7) ? null : (decimal)reader.GetDouble(7),
                         Discount = reader.IsDBNull(8) ? null : (decimal)reader.GetDouble(8),
-                        SortOrder = reader.IsDBNull(10) ? 0 : reader.GetInt32(10)
+                        SortOrder = reader.IsDBNull(10) ? 0 : reader.GetInt32(10),
+                        Currency = reader.IsDBNull(11) ? null : reader.GetString(11),
+                        VatType = reader.IsDBNull(12) ? null : reader.GetString(12)
                     });
                 }
             }

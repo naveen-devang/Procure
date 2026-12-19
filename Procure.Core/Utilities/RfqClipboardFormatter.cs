@@ -84,6 +84,8 @@ namespace Procure.Utilities
             dataPackage.SetHtmlFormat(Windows.ApplicationModel.DataTransfer.HtmlFormatHelper.CreateHtmlFormat(html));
             dataPackage.SetText(plainText);
             Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(dataPackage);
+            // Without Flush the table is gone from the clipboard once Procure closes (Clipboard.Flush docs).
+            try { Windows.ApplicationModel.DataTransfer.Clipboard.Flush(); } catch { /* still pasteable while open */ }
             return Task.CompletedTask;
         }
     }

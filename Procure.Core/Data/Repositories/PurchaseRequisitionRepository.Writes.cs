@@ -10,6 +10,32 @@ namespace Procure.Data.Repositories
     // Single-entity writes: PR, RFQ, PCR/approval and PO, plus the shared UPSERT helpers.
     public partial class PurchaseRequisitionRepository
     {
+        // A charge's own currency and VAT (v31), on quotes and POs alike; NULL follows the quote / PO.
+        internal const string ChargeColumns = "FreightCurrency, FreightVatType, OtherChargesCurrency, OtherChargesVatType, DiscountCurrency, DiscountVatType";
+        private const string ChargeValues = "@FreightCurrency, @FreightVatType, @OtherChargesCurrency, @OtherChargesVatType, @DiscountCurrency, @DiscountVatType";
+        private const string ChargeUpdates = @",
+    FreightCurrency = excluded.FreightCurrency, FreightVatType = excluded.FreightVatType,
+    OtherChargesCurrency = excluded.OtherChargesCurrency, OtherChargesVatType = excluded.OtherChargesVatType,
+    DiscountCurrency = excluded.DiscountCurrency, DiscountVatType = excluded.DiscountVatType";
+
+        private static void AddChargeParameters(SqliteCommand cmd, string? freightCurrency, string? freightVat,
+            string? otherCurrency, string? otherVat, string? discountCurrency, string? discountVat)
+        {
+            static object V(string? s) => string.IsNullOrWhiteSpace(s) ? DBNull.Value : s.Trim();
+            cmd.Parameters.AddWithValue("@FreightCurrency", V(freightCurrency));
+            cmd.Parameters.AddWithValue("@FreightVatType", V(freightVat));
+            cmd.Parameters.AddWithValue("@OtherChargesCurrency", V(otherCurrency));
+            cmd.Parameters.AddWithValue("@OtherChargesVatType", V(otherVat));
+            cmd.Parameters.AddWithValue("@DiscountCurrency", V(discountCurrency));
+            cmd.Parameters.AddWithValue("@DiscountVatType", V(discountVat));
+        }
+
+        private static void AddChargeParameters(SqliteCommand cmd, RequestForQuotation q) => AddChargeParameters(cmd,
+            q.FreightCurrency, q.FreightVatType, q.OtherChargesCurrency, q.OtherChargesVatType, q.DiscountCurrency, q.DiscountVatType);
+
+        private static void AddChargeParameters(SqliteCommand cmd, PurchaseOrder p) => AddChargeParameters(cmd,
+            p.FreightCurrency, p.FreightVatType, p.OtherChargesCurrency, p.OtherChargesVatType, p.DiscountCurrency, p.DiscountVatType);
+
         // UPSERTs the PurchaseRequisition row only. Shared by SaveAsync (inside its transaction)
         // and SavePrFieldsAsync (standalone), so the UPSERT SQL exists exactly once.
         private static async Task UpsertPrRowAsync(SqliteConnection connection, SqliteTransaction? tx, PurchaseRequisition pr)
@@ -333,8 +359,8 @@ ON CONFLICT(Id) DO UPDATE SET
             {
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, SortOrder)
-VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @SharedPrs, @Warranty, @TechnicalApproval, " + DatabaseConstants.SqlNextRfqSortOrder + @")
+INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, Rates, " + ChargeColumns + @", SortOrder)
+VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @SharedPrs, @Warranty, @TechnicalApproval, @Rates, " + ChargeValues + ", " + DatabaseConstants.SqlNextRfqSortOrder + @")
 -- An edit never moves an RFQ: SortOrder is not in the update list.
 ON CONFLICT(Id) DO UPDATE SET
     RfqNo = excluded.RfqNo,
@@ -353,7 +379,8 @@ ON CONFLICT(Id) DO UPDATE SET
     Currency = excluded.Currency,
     SharedPrs = excluded.SharedPrs,
     Warranty = excluded.Warranty,
-    TechnicalApproval = excluded.TechnicalApproval;";
+    TechnicalApproval = excluded.TechnicalApproval,
+    Rates = excluded.Rates" + ChargeUpdates + ";";
 
                 cmd.Parameters.AddWithValue("@Id", rfq.Id.ToString());
                 cmd.Parameters.AddWithValue("@PrId", rfq.PrId.ToString());
@@ -374,6 +401,8 @@ ON CONFLICT(Id) DO UPDATE SET
                 cmd.Parameters.AddWithValue("@SharedPrs", rfq.SharedPrs ?? string.Empty);
                 cmd.Parameters.AddWithValue("@Warranty", rfq.Warranty ?? string.Empty);
                 cmd.Parameters.AddWithValue("@TechnicalApproval", rfq.TechnicalApproval ?? string.Empty);
+                cmd.Parameters.AddWithValue("@Rates", rfq.Rates ?? string.Empty);
+                AddChargeParameters(cmd, rfq);
 
                 await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
             }
@@ -393,8 +422,8 @@ ON CONFLICT(Id) DO UPDATE SET
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency)
-VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency)
+INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency, Currency, VatType)
+VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency, @Currency, @VatType)
 ON CONFLICT(Id) DO UPDATE SET
     ItemName = excluded.ItemName,
     Quantity = excluded.Quantity,
@@ -406,7 +435,9 @@ ON CONFLICT(Id) DO UPDATE SET
     PriceNote = excluded.PriceNote,
     Notes = excluded.Notes,
     SortOrder = excluded.SortOrder,
-    LastPriceCurrency = excluded.LastPriceCurrency;";
+    LastPriceCurrency = excluded.LastPriceCurrency,
+    Currency = excluded.Currency,
+    VatType = excluded.VatType;";
 
                 var pId = cmd.Parameters.Add("@Id", SqliteType.Text);
                 var pRfqId = cmd.Parameters.Add("@RfqId", SqliteType.Text);
@@ -422,6 +453,8 @@ ON CONFLICT(Id) DO UPDATE SET
                 var pNotes = cmd.Parameters.Add("@Notes", SqliteType.Text);
                 var pSortOrder = cmd.Parameters.Add("@SortOrder", SqliteType.Integer);
                 var pLastPriceCurrency = cmd.Parameters.Add("@LastPriceCurrency", SqliteType.Text);
+                var pCurrency = cmd.Parameters.Add("@Currency", SqliteType.Text);
+                var pVatType = cmd.Parameters.Add("@VatType", SqliteType.Text);
 
                 int sortOrder = 0;
                 foreach (var item in rfq.Items)
@@ -440,6 +473,8 @@ ON CONFLICT(Id) DO UPDATE SET
                     pNotes.Value = item.Notes ?? string.Empty;
                     pSortOrder.Value = sortOrder++;
                     pLastPriceCurrency.Value = (object?)item.LastPriceCurrency ?? DBNull.Value;
+                    pCurrency.Value = (object?)item.Currency ?? DBNull.Value;
+                    pVatType.Value = (object?)item.VatType ?? DBNull.Value;
 
                     await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
                 }
@@ -679,8 +714,8 @@ ON CONFLICT(Id) DO UPDATE SET
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO PurchaseOrder (Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType, TransportContractNumber, TransporterName, TransportRatePerUnit, TransportTotal, TransportMode)
-VALUES (@Id, @PrId, @PoNo, @Vendor, @LinkedRfqId, @Value, @Status, @Date, @CombinedPrs, @Currency, @BaseAmount, @Freight, @OtherCharges, @Discount, @VatType, @TransportContractNumber, @TransporterName, @TransportRatePerUnit, @TransportTotal, @TransportMode)
+INSERT INTO PurchaseOrder (Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType, TransportContractNumber, TransporterName, TransportRatePerUnit, TransportTotal, TransportMode, Rates, " + ChargeColumns + @")
+VALUES (@Id, @PrId, @PoNo, @Vendor, @LinkedRfqId, @Value, @Status, @Date, @CombinedPrs, @Currency, @BaseAmount, @Freight, @OtherCharges, @Discount, @VatType, @TransportContractNumber, @TransporterName, @TransportRatePerUnit, @TransportTotal, @TransportMode, @Rates, " + ChargeValues + @")
 ON CONFLICT(Id) DO UPDATE SET
     PoNo = excluded.PoNo,
     Vendor = excluded.Vendor,
@@ -699,7 +734,8 @@ ON CONFLICT(Id) DO UPDATE SET
     TransporterName = excluded.TransporterName,
     TransportRatePerUnit = excluded.TransportRatePerUnit,
     TransportTotal = excluded.TransportTotal,
-    TransportMode = excluded.TransportMode;";
+    TransportMode = excluded.TransportMode,
+    Rates = excluded.Rates" + ChargeUpdates + ";";
 
                 cmd.Parameters.AddWithValue("@Id", po.Id.ToString());
                 cmd.Parameters.AddWithValue("@PrId", po.PrId.ToString());
@@ -721,6 +757,8 @@ ON CONFLICT(Id) DO UPDATE SET
                 cmd.Parameters.AddWithValue("@TransportRatePerUnit", po.TransportRatePerUnit.HasValue ? (object)po.TransportRatePerUnit.Value : DBNull.Value);
                 cmd.Parameters.AddWithValue("@TransportTotal", po.TransportTotal.HasValue ? (object)po.TransportTotal.Value : DBNull.Value);
                 cmd.Parameters.AddWithValue("@TransportMode", string.IsNullOrWhiteSpace(po.TransportMode) ? TransportModes.Order : po.TransportMode);
+                cmd.Parameters.AddWithValue("@Rates", po.Rates ?? string.Empty);
+                AddChargeParameters(cmd, po);
 
                 await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
 
@@ -741,8 +779,8 @@ ON CONFLICT(Id) DO UPDATE SET
                     using var itemCmd = connection.CreateCommand();
                     itemCmd.Transaction = tx;
                     itemCmd.CommandText = @"
-INSERT INTO PurchaseOrderItem (Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder)
-VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPrice, @Discount, @LineTotal, @SortOrder)
+INSERT INTO PurchaseOrderItem (Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder, Currency, VatType)
+VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPrice, @Discount, @LineTotal, @SortOrder, @Currency, @VatType)
 ON CONFLICT(Id) DO UPDATE SET
     PoId = excluded.PoId,
     PrItemId = excluded.PrItemId,
@@ -753,7 +791,9 @@ ON CONFLICT(Id) DO UPDATE SET
     UnitPrice = excluded.UnitPrice,
     Discount = excluded.Discount,
     LineTotal = excluded.LineTotal,
-    SortOrder = excluded.SortOrder;";
+    SortOrder = excluded.SortOrder,
+    Currency = excluded.Currency,
+    VatType = excluded.VatType;";
 
                     var iSortOrder = itemCmd.Parameters.Add("@SortOrder", SqliteType.Integer);
                     var iId = itemCmd.Parameters.Add("@Id", SqliteType.Text);
@@ -766,6 +806,8 @@ ON CONFLICT(Id) DO UPDATE SET
                     var iUnitPrice = itemCmd.Parameters.Add("@UnitPrice", SqliteType.Real);
                     var iDiscount = itemCmd.Parameters.Add("@Discount", SqliteType.Real);
                     var iLineTotal = itemCmd.Parameters.Add("@LineTotal", SqliteType.Real);
+                    var iCurrency = itemCmd.Parameters.Add("@Currency", SqliteType.Text);
+                    var iVatType = itemCmd.Parameters.Add("@VatType", SqliteType.Text);
 
                     // Same reuse for the nested transport-allocation UPSERT, shared across every
                     // item's allocations rather than rebuilt per item or per allocation.
@@ -805,6 +847,8 @@ ON CONFLICT(Id) DO UPDATE SET
                         iUnitPrice.Value = item.UnitPrice.HasValue ? (object)item.UnitPrice.Value : DBNull.Value;
                         iDiscount.Value = item.Discount.HasValue ? (object)item.Discount.Value : DBNull.Value;
                         iLineTotal.Value = item.LineTotal;
+                        iCurrency.Value = (object?)item.Currency ?? DBNull.Value;
+                        iVatType.Value = (object?)item.VatType ?? DBNull.Value;
 
                         await itemCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
 

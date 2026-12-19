@@ -14,7 +14,7 @@ namespace Procure.Data
         /// re-checked and the new column will be missing at runtime. Editing the script without
         /// changing its shape - as removing the per-connection PRAGMAs did - needs no bump.
         /// </summary>
-        public const int SchemaVersion = 29;
+        public const int SchemaVersion = 31;
 
         public static string DefaultDatabaseDirectory => AppPaths.AppData;
 
@@ -985,6 +985,9 @@ WHERE i.PoDate IS NOT COALESCE((SELECT Date FROM PurchaseOrder WHERE Id = i.PoId
         private const string RfqDateOf = "COALESCE((SELECT COALESCE(QuoteReceivedDate, SentDate) FROM RequestForQuotation WHERE Id = {0}), '')";
         /// <summary>The RFQ's currency, 'AED' when blank - the same default the rest of the app uses.</summary>
         private const string RfqCurrencyOf = "COALESCE((SELECT COALESCE(NULLIF(trim(Currency), ''), 'AED') FROM RequestForQuotation WHERE Id = {0}), 'AED')";
+        /// <summary>A quote line's own currency, else its RFQ's (v30: a line can carry its own).</summary>
+        private static string LineCurrencyOf(string line, string rfqId) =>
+            $"COALESCE(NULLIF(trim({line}.Currency), ''), {string.Format(RfqCurrencyOf, rfqId)})";
         private const string LooseKeyOf =
             "replace(replace(replace(replace(replace(replace(replace(replace(lower(trim({0})),' ',''),'-',''),'_',''),'.',''),'/',''),',',''),'(',''),')','')";
 
@@ -1009,6 +1012,7 @@ CREATE INDEX IF NOT EXISTS IX_RfqItem_Cover ON RfqItem(lower(trim(ItemName)), Qu
 DROP TRIGGER IF EXISTS TR_RfqItem_Date_Insert;
 DROP TRIGGER IF EXISTS TR_RfqItem_Date_Move;
 DROP TRIGGER IF EXISTS TR_Rfq_Date_ToItems;
+DROP TRIGGER IF EXISTS TR_RfqItem_Currency;
 DROP TRIGGER IF EXISTS TR_RfqItem_Agg_Insert;
 DROP TRIGGER IF EXISTS TR_RfqItem_Agg_Delete;
 DROP TRIGGER IF EXISTS TR_RfqItem_Agg_Rename;
@@ -1018,18 +1022,22 @@ DROP TRIGGER IF EXISTS TR_PoItem_Agg_Rename;
 
 CREATE TRIGGER TR_RfqItem_Date_Insert AFTER INSERT ON RfqItem
 BEGIN
-    UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "NEW.RfqId")}, QuoteCurrency = {string.Format(RfqCurrencyOf, "NEW.RfqId")} WHERE rowid = NEW.rowid;
+    UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "NEW.RfqId")}, QuoteCurrency = {LineCurrencyOf("NEW", "NEW.RfqId")} WHERE rowid = NEW.rowid;
 END;
 CREATE TRIGGER TR_RfqItem_Date_Move AFTER UPDATE OF RfqId ON RfqItem WHEN OLD.RfqId IS NOT NEW.RfqId
 BEGIN
-    UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "NEW.RfqId")}, QuoteCurrency = {string.Format(RfqCurrencyOf, "NEW.RfqId")} WHERE rowid = NEW.rowid;
+    UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "NEW.RfqId")}, QuoteCurrency = {LineCurrencyOf("NEW", "NEW.RfqId")} WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER TR_RfqItem_Currency AFTER UPDATE OF Currency ON RfqItem WHEN OLD.Currency IS NOT NEW.Currency
+BEGIN
+    UPDATE RfqItem SET QuoteCurrency = {LineCurrencyOf("NEW", "NEW.RfqId")} WHERE rowid = NEW.rowid;
 END;
 CREATE TRIGGER TR_Rfq_Date_ToItems AFTER UPDATE OF SentDate, QuoteReceivedDate, Currency ON RequestForQuotation
 WHEN COALESCE(OLD.QuoteReceivedDate, OLD.SentDate, '') IS NOT COALESCE(NEW.QuoteReceivedDate, NEW.SentDate, '')
   OR OLD.Currency IS NOT NEW.Currency
 BEGIN
     UPDATE RfqItem SET QuoteDate = COALESCE(NEW.QuoteReceivedDate, NEW.SentDate, ''),
-                       QuoteCurrency = COALESCE(NULLIF(trim(NEW.Currency), ''), 'AED') WHERE RfqId = NEW.Id;
+                       QuoteCurrency = COALESCE(NULLIF(trim(Currency), ''), NULLIF(trim(NEW.Currency), ''), 'AED') WHERE RfqId = NEW.Id;
 END;
 
 CREATE TRIGGER TR_RfqItem_Agg_Insert AFTER INSERT ON RfqItem
@@ -1063,7 +1071,7 @@ UPDATE RequestForQuotation SET SortOrder = (
             "COALESCE((SELECT MAX(SortOrder) + 1 FROM RequestForQuotation WHERE PrId = @PrId), 0)";
 
         public static readonly string SqlBackfillItemPrices = $@"
-UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "RfqId")}, QuoteCurrency = {string.Format(RfqCurrencyOf, "RfqId")};
+UPDATE RfqItem SET QuoteDate = {string.Format(RfqDateOf, "RfqId")}, QuoteCurrency = {LineCurrencyOf("RfqItem", "RfqId")};
 DELETE FROM ItemAggregate;
 INSERT INTO ItemAggregate (ItemKey, ItemName, LooseKey, LineCount)
 SELECT lower(trim(ItemName)), max(trim(ItemName)), {string.Format(LooseKeyOf, "max(ItemName)")}, COUNT(*)
@@ -1074,7 +1082,7 @@ FROM ({AllItemLines}) WHERE lower(trim(ItemName)) <> '' GROUP BY 1;";
         public static readonly string SqlStaleItemPriceCount = $@"
 SELECT
     (SELECT COUNT(*) FROM RfqItem AS i WHERE i.QuoteDate IS NOT {string.Format(RfqDateOf, "i.RfqId")}
-                                            OR i.QuoteCurrency IS NOT {string.Format(RfqCurrencyOf, "i.RfqId")})
+                                            OR i.QuoteCurrency IS NOT {LineCurrencyOf("i", "i.RfqId")})
     +
     (SELECT COUNT(*) FROM (SELECT ItemKey, LineCount FROM ItemAggregate
         EXCEPT SELECT lower(trim(ItemName)), COUNT(*) FROM ({AllItemLines}) WHERE lower(trim(ItemName)) <> '' GROUP BY 1))
@@ -1086,7 +1094,7 @@ SELECT
         /// leaving out the requisitions in {0} - a quote's own PR must not supply its own "last price".
         /// Net of the line's per-unit discount: what was actually paid.</summary>
         public const string SqlLastPaidPriceTemplate = @"
-SELECT max(0, i.UnitPrice - COALESCE(i.Discount, 0)), po.Currency, po.Date, po.PoNo, po.Vendor
+SELECT max(0, i.UnitPrice - COALESCE(i.Discount, 0)), COALESCE(NULLIF(trim(i.Currency), ''), po.Currency), po.Date, po.PoNo, po.Vendor
 FROM PurchaseOrderItem AS i
 JOIN PurchaseOrder AS po ON po.Id = i.PoId
 WHERE lower(trim(i.ItemName)) = lower(trim(@Name)) AND i.UnitPrice > 0 AND po.PrId NOT IN ({0})

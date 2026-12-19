@@ -170,7 +170,7 @@ namespace Procure.PageModels
                         };
                     }
 
-                    selection.NotifyCalculationsChanged();
+                    selection.UseSettingsRates(_settingsService.LocalCurrency, SettingsRatesToLocal());
                     PoRfqSelections.Add(selection);
                 }
             }
@@ -235,6 +235,7 @@ namespace Procure.PageModels
             {
                 OnTotalsRecalculated = RecalculatePoModalTotals
             };
+            selection.UseSettingsRates(_settingsService.LocalCurrency, SettingsRatesToLocal());
 
             PoRfqSelections.Add(selection);
 
@@ -690,6 +691,12 @@ namespace Procure.PageModels
                         await _dialogs.DisplayAlertAsync("Validation", $"Please enter a PO Number for {rfqSel.VendorName}.", "OK");
                     return;
                 }
+                // A line in another currency cannot be totalled without its rate.
+                if (MissingRateMessage(rfqSel.RateRows) is { } rateMessage)
+                {
+                    await _dialogs.DisplayAlertAsync("Exchange Rate", $"{rfqSel.VendorName}: {rateMessage}", "OK");
+                    return;
+                }
             }
 
             try
@@ -776,6 +783,8 @@ namespace Procure.PageModels
         // a brand-new PO: the wizard row Ids are minted once per modal open, and reusing them on a
         // retry after a partial failure would re-parent the first save's item rows onto the
         // duplicate via the repository's ON CONFLICT(Id) upsert.
+        internal static void ApplySelectionToPoForTest(PoRfqSelection rfqSel, PurchaseOrder po) => ApplySelectionToPo(rfqSel, po, freshItemIds: true);
+
         private static void ApplySelectionToPo(PoRfqSelection rfqSel, PurchaseOrder po, bool freshItemIds)
         {
             po.PoNo = rfqSel.PoNo.Trim();
@@ -787,6 +796,14 @@ namespace Procure.PageModels
             po.OtherCharges = rfqSel.OtherCharges;
             po.Discount = rfqSel.OverallDiscount;
             po.VatType = rfqSel.VatType;
+            po.Rates = rfqSel.UsedRatesText;
+            // Same as the order's saves as "follow the order", like a line's.
+            po.FreightCurrency = QuoteMath.Override(rfqSel.FreightTag.Currency, po.Currency);
+            po.FreightVatType = QuoteMath.Override(rfqSel.FreightTag.VatType, po.VatType, isVat: true);
+            po.OtherChargesCurrency = QuoteMath.Override(rfqSel.OtherTag.Currency, po.Currency);
+            po.OtherChargesVatType = QuoteMath.Override(rfqSel.OtherTag.VatType, po.VatType, isVat: true);
+            po.DiscountCurrency = QuoteMath.Override(rfqSel.DiscountTag.Currency, po.Currency);
+            po.DiscountVatType = QuoteMath.Override(rfqSel.DiscountTag.VatType, po.VatType, isVat: true);
 
             // Transport is never folded into po.Value/BaseAmount above - stored and shown separately.
             // Whole-order mode fills the four columns; per-line leaves them null and writes an
@@ -813,7 +830,10 @@ namespace Procure.PageModels
                         Quantity = itemSel.Quantity,
                         Unit = itemSel.Unit,
                         UnitPrice = itemSel.QuotedUnitPrice,
-                        Discount = itemSel.Discount
+                        Discount = itemSel.Discount,
+                        // Same as the order's saves as "follow the order".
+                        Currency = QuoteMath.Override(itemSel.Currency, po.Currency),
+                        VatType = QuoteMath.Override(itemSel.VatType, po.VatType, isVat: true)
                     };
 
                     if (po.IsLineTransport)

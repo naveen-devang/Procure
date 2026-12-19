@@ -189,4 +189,15 @@
         <Setter Property="Foreground" Value="{ThemeResource AppTextSecondary}" />
     </Style>
 
+    <!-- A line row in the Edit PR / Create PR item lists (PrLineList): the reorderable ListView's row
+         with no padding or own tab stop, so the row looks like the old plain list and Tab goes straight
+         from one row's boxes to the next row's. -->
+    <Style x:Key="PrLineItemContainerStyle" TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Margin" Value="0" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="IsTabStop" Value="False" />
+    </Style>
+
 </ResourceDictionary>

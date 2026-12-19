@@ -25,6 +25,13 @@ public partial class App : Application
         // and sets VelopackLocator.Current, which UpdateService's UpdateManager needs at construction.
         Velopack.VelopackApp.Build().Run();
 
+        // Velopack starts the app with its working folder set to the install's current\ folder, and every
+        // program this app opens (Excel/PDF viewer from an export, Explorer, the browser) inherits it. Any
+        // of those still running - Edge and Excel often stay open for days - hold current\ open, so the
+        // updater cannot rename it, quietly puts the old version back, and every later update fails the
+        // same way until a reinstall. Working from the data folder keeps current\ free.
+        try { Environment.CurrentDirectory = Procure.AppPaths.AppData; } catch { /* best effort */ }
+
         InitializeComponent();
         UiQueue = DispatcherQueue.GetForCurrentThread();
 

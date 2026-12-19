@@ -99,6 +99,10 @@ namespace Procure.Data
                 await Measure("09c one edit travels one hop (PR->RFQ->PO)", () => FieldLevelDownstreamSyncAsync(db, repo));
                 await Measure("09d words instead of a price on a quote line", () => PriceNoteFlowAsync(db, repo));
                 await Measure("09e historical price currency travels with it", () => HistoricalPriceCurrencyFlowAsync(db, repo));
+                await Measure("09f reordered PR re-sorts its open quotes", () => ReorderFollowsIntoOpenQuotesAsync(db, repo));
+                await Measure("09g a line's own currency and VAT are kept", () => MixedLinesRoundTripAsync(db, repo));
+                await Measure("09h a mixed quote end to end: window, PCR, PO, history", () => MixedQuoteEndToEndAsync(db, repo));
+                await Measure("09i charges in their own currency, end to end", () => ChargesEndToEndAsync(db, repo));
                 await Measure("10 guard decisions (ordered / quoted)", () => GuardDecisionsAsync(db, repo));
                 await Measure("11 deletes and cascade", () => DeleteFlowAsync(db, repo));
                 await Measure("12 PCR export (Excel + PDF)", () => PcrExportFlowAsync(db, repo));
@@ -894,6 +898,112 @@ namespace Procure.Data
                 $"a currency change to the requisition's estimate reaches the open quote; got {afterLine1.LastPriceCurrency}");
         }
 
+        /// <summary>Lines dragged into a new order in Edit PR: the PR saves in that order, an open quote
+        /// follows it, a quote that has been ordered from keeps the order that went out, and an edit that
+        /// reorders nothing leaves every quote where it was.</summary>
+        private static async Task ReorderFollowsIntoOpenQuotesAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
+        {
+            var model = HostServices?.GetService<PrListPageModel>();
+            if (model == null)
+            {
+                Failures.Add("SKIPPED 09f: the PR board page model was not available from the container.");
+                return;
+            }
+
+            var pr = NewPr("reorder", (_marker + "-A", 1m), (_marker + "-B", 2m), (_marker + "-C", 3m));
+            await repo.SaveAsync(pr);
+
+            var open = NewRfq(pr, "reorder-open");
+            open.Items.Add(NewRfqLine(pr.Items[0], price: 10m));
+            open.Items.Add(NewRfqLine(pr.Items[1], price: 20m));
+            open.Items.Add(NewRfqLine(pr.Items[2], price: 30m));
+            await repo.SaveRfqAsync(open);
+
+            var ordered = NewRfq(pr, "reorder-ordered");
+            foreach (var item in pr.Items) ordered.Items.Add(NewRfqLine(item, price: 5m));
+            await repo.SaveRfqAsync(ordered);
+
+            var mid = await Reload(repo, pr.Id);
+            var orderedQuote = mid.Rfqs.Single(r => r.Vendor.EndsWith("reorder-ordered", StringComparison.Ordinal));
+            var po = NewPo(mid, orderedQuote, "PO-REORDER");
+            po.Items.Add(NewPoLine(mid.Items[0], 1m, 5m));
+            await repo.SavePoAsync(po);
+
+            static string Short(string name) => name[(name.LastIndexOf('-') + 1)..];
+            static string Names<T>(IEnumerable<T> lines, Func<T, string> name) => string.Join(" ", lines.Select(l => Short(name(l))));
+            static PrItem Copy(PrItem i) => new() { Id = i.Id, PrId = i.PrId, ItemName = i.ItemName, Quantity = i.Quantity, Unit = i.Unit, SortOrder = i.SortOrder };
+
+            // What the modal hands over after dragging C to the top: C, a blank row, A, B, and a new D.
+            var live = await Reload(repo, pr.Id);
+            var a = live.Items[0]; var b = live.Items[1]; var c = live.Items[2];
+            var edited = new List<PrItem>
+            {
+                Copy(c),
+                new() { Id = Guid.NewGuid(), PrId = live.Id, ItemName = "", Quantity = 1m, Unit = "NOS" },
+                Copy(a),
+                Copy(b),
+                new() { Id = Guid.NewGuid(), PrId = live.Id, ItemName = _marker + "-D", Quantity = 4m, Unit = "NOS" },
+            };
+            var kept = edited.Where(i => !string.IsNullOrWhiteSpace(i.ItemName)).ToList();   // what Save keeps
+
+            var preEdit = live.Items.ToList();
+            live.Items = new ObservableCollection<PrItem>(kept);
+            await repo.SaveAsync(live);
+            var summary = await model.RunQuoteSyncForTestAsync(live, preEdit, kept);
+            await AssertDerivedDataFreshAsync(db, "after a reordered PR synced into its quotes");
+
+            var after = await Reload(repo, pr.Id);
+            Assert(Names(after.Items.OrderBy(i => i.SortOrder), i => i.ItemName) == "C A B D",
+                $"the PR saves in the dragged order, blank row dropped; got '{Names(after.Items.OrderBy(i => i.SortOrder), i => i.ItemName)}'");
+
+            var openAfter = after.Rfqs.Single(r => r.Vendor.EndsWith("reorder-open", StringComparison.Ordinal)).Items.OrderBy(i => i.SortOrder).ToList();
+            Assert(Names(openAfter, i => i.ItemName) == "C A B D",
+                $"the open quote follows the new order, new line in its place; got '{Names(openAfter, i => i.ItemName)}'");
+            Assert(openAfter[0].QuotedUnitPrice == 30m && openAfter[1].QuotedUnitPrice == 10m && openAfter[2].QuotedUnitPrice == 20m,
+                "and every line kept its own price");
+
+            var orderedAfter = after.Rfqs.Single(r => r.Vendor.EndsWith("reorder-ordered", StringComparison.Ordinal)).Items.OrderBy(i => i.SortOrder).ToList();
+            Assert(Names(orderedAfter, i => i.ItemName) == "A B C",
+                $"the ordered quote keeps the order that went out; got '{Names(orderedAfter, i => i.ItemName)}'");
+            Assert(summary.Contains("line order updated", StringComparison.OrdinalIgnoreCase),
+                $"and the save says the order moved; got '{summary}'");
+
+            // A second edit that only changes a quantity must not touch any quote's order. Put the open
+            // quote in a different order first, so a re-sort would show.
+            var open2 = after.Rfqs.Single(r => r.Vendor.EndsWith("reorder-open", StringComparison.Ordinal));
+            open2.Items.Move(open2.Items.Count - 1, 0);
+            await repo.SaveRfqAsync(open2);
+
+            var live2 = await Reload(repo, pr.Id);
+            var quoteBefore = Names(live2.Rfqs.Single(r => r.Vendor.EndsWith("reorder-open", StringComparison.Ordinal)).Items.OrderBy(i => i.SortOrder), i => i.ItemName);
+            var edited2 = live2.Items.Select(Copy).ToList();
+            edited2[1].Quantity = 9m;
+            var preEdit2 = live2.Items.ToList();
+            live2.Items = new ObservableCollection<PrItem>(edited2);
+            await repo.SaveAsync(live2);
+            var summary2 = await model.RunQuoteSyncForTestAsync(live2, preEdit2, edited2);
+
+            var after2 = await Reload(repo, pr.Id);
+            var quoteAfter = Names(after2.Rfqs.Single(r => r.Vendor.EndsWith("reorder-open", StringComparison.Ordinal)).Items.OrderBy(i => i.SortOrder), i => i.ItemName);
+            Assert(quoteAfter == quoteBefore, $"an edit that reorders nothing leaves the quote's order alone; was '{quoteBefore}', got '{quoteAfter}'");
+            Assert(!summary2.Contains("line order updated", StringComparison.OrdinalIgnoreCase),
+                $"and does not claim to have moved it; got '{summary2}'");
+
+            // A third edit: a new line E, added at the bottom and dragged up between C and A. The old lines
+            // keep their order, but E's place is a reorder: the open quote must get E there, not at the end.
+            var live3 = await Reload(repo, pr.Id);
+            var edited3 = live3.Items.OrderBy(i => i.SortOrder).Select(Copy).ToList();
+            edited3.Insert(1, new() { Id = Guid.NewGuid(), PrId = live3.Id, ItemName = _marker + "-E", Quantity = 5m, Unit = "NOS" });
+            var preEdit3 = live3.Items.ToList();
+            live3.Items = new ObservableCollection<PrItem>(edited3);
+            await repo.SaveAsync(live3);
+            await model.RunQuoteSyncForTestAsync(live3, preEdit3, edited3);
+
+            var after3 = await Reload(repo, pr.Id);
+            var quote3 = Names(after3.Rfqs.Single(r => r.Vendor.EndsWith("reorder-open", StringComparison.Ordinal)).Items.OrderBy(i => i.SortOrder), i => i.ItemName);
+            Assert(quote3 == "C E A B D", $"a new line dragged into the middle lands there in the open quote; got '{quote3}'");
+        }
+
         private static async Task GuardDecisionsAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
         {
             var pr = NewPr("guards", (Brush, 12m), (Gasket, 4m));
@@ -1174,6 +1284,566 @@ namespace Procure.Data
         /// <summary>Last price: the newest priced PO line for an item, by PO date, net of its discount,
         /// matched ignoring case and outer spaces, never from the quote's own PR - and a PO whose date
         /// is changed moves with it. The form fills only empty lines and says where the price came from.</summary>
+        /// <summary>Per-line currency and VAT: a quote line in USD under reverse charge beside AED lines.
+        /// The overrides and the quote's rates survive a save; price history records the line in its own
+        /// currency, and keeps it when the quote's main currency changes.</summary>
+        private static async Task MixedLinesRoundTripAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
+        {
+            var valve = $"{_marker} Mixed valve";
+            var actuator = $"{_marker} Mixed actuator";
+            var cert = $"{_marker} Mixed certificate";
+            var pr = NewPr("mixed", (valve, 10m), (actuator, 2m), (cert, 1m));
+            await repo.SaveAsync(pr);
+
+            var rfq = NewRfq(pr, "mixed");
+            rfq.Rates = "USD=3.6725";
+            rfq.Items.Add(NewRfqLine(pr.Items[0], price: 850m));
+            var b = NewRfqLine(pr.Items[1], price: 1240m);
+            b.Currency = "USD";
+            b.VatType = "RC";
+            rfq.Items.Add(b);
+            var c = NewRfqLine(pr.Items[2], price: 300m);
+            c.VatType = "V0";
+            rfq.Items.Add(c);
+            await repo.SaveRfqAsync(rfq);
+            await AssertDerivedDataFreshAsync(db, "after saving a mixed quote");
+
+            var read = (await Reload(repo, pr.Id)).Rfqs.Single(r => r.Id == rfq.Id);
+            var ra = read.Items.Single(i => i.ItemName == valve);
+            var rb = read.Items.Single(i => i.ItemName == actuator);
+            var rc = read.Items.Single(i => i.ItemName == cert);
+            Assert(ra.Currency is null && ra.VatType is null, $"09g: a following line stays null; got {ra.Currency}/{ra.VatType}");
+            Assert(rb.Currency == "USD" && rb.VatType == "RC", $"09g: the USD/RC line keeps both; got {rb.Currency}/{rb.VatType}");
+            Assert(rc.Currency is null && rc.VatType == "V0", $"09g: the 0% line keeps its VAT; got {rc.Currency}/{rc.VatType}");
+            Assert(read.Rates == "USD=3.6725", $"09g: the quote keeps its rate; got '{read.Rates}'");
+
+            async Task<string?> QuoteCurrencyOf(Guid lineId)
+            {
+                using var connection = db.CreateConnection();
+                await connection.OpenAsync();
+                using var cmd = connection.CreateCommand();
+                cmd.CommandText = "SELECT QuoteCurrency FROM RfqItem WHERE Id = @Id;";
+                cmd.Parameters.AddWithValue("@Id", lineId.ToString());
+                return (await cmd.ExecuteScalarAsync()) as string;
+            }
+            Assert(await QuoteCurrencyOf(rb.Id) == "USD", "09g: price history records the USD line in USD");
+            Assert(await QuoteCurrencyOf(ra.Id) == "AED", "09g: and a following line in the quote's currency");
+
+            read.Currency = "EUR";
+            await repo.SaveRfqAsync(read);
+            Assert(await QuoteCurrencyOf(ra.Id) == "EUR", "09g: a following line moves with the quote's currency");
+            Assert(await QuoteCurrencyOf(rb.Id) == "USD", "09g: the USD line keeps its own");
+            await AssertDerivedDataFreshAsync(db, "after changing a mixed quote's currency");
+
+            var withQuote = await Reload(repo, pr.Id);
+            var po = NewPo(withQuote, withQuote.Rfqs.Single(), "PO-MIXED");
+            po.Rates = "USD=3.6725";
+            var line = NewPoLine(withQuote.Items[1], 2m, 1240m);
+            line.Currency = "USD";
+            line.VatType = "RC";
+            po.Items.Add(line);
+            await repo.SavePoAsync(po);
+            var poRead = (await Reload(repo, pr.Id)).Pos.Single(p => p.Id == po.Id);
+            Assert(poRead.Rates == "USD=3.6725", $"09g: the PO keeps its rate; got '{poRead.Rates}'");
+            Assert(poRead.Items.Single().Currency == "USD" && poRead.Items.Single().VatType == "RC",
+                $"09g: the PO line keeps USD/RC; got {poRead.Items.Single().Currency}/{poRead.Items.Single().VatType}");
+
+            var other = NewPr("mixed-other", (actuator, 1m));
+            await repo.SaveAsync(other);
+            var paid = (await repo.GetLastPaidPricesAsync(new[] { actuator }, new[] { other.Id })).Values.FirstOrDefault();
+            Assert(paid?.Price == 1240m && paid.Currency == "USD",
+                $"09g: the last price paid for the actuator is USD 1,240; got {paid?.Currency} {paid?.Price}");
+            await AssertDerivedDataFreshAsync(db, "after a mixed PO");
+        }
+
+        /// <summary>The canvas sample end to end. Gulf Valves (AED, 5%, 1 USD = 3.6725 AED): valve 10 x 850,
+        /// gasket 20 x 45, actuator 2 x USD 1,240 reverse charge, certificate 1 x 300 zero-rated, freight 600
+        /// = 19,907.80, paying AED 10,800 + USD 2,480. Emirates Flow, all AED at 5%: 8,800 / 840 / 9,400 / 250
+        /// = 20,254.50. Entered through the quote window's page model, compared on the PCR, ordered through
+        /// the PO window's card, followed by the order when the quote changes, and remembered in USD.</summary>
+        private static async Task MixedQuoteEndToEndAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
+        {
+            var valve = $"{_marker} E2E valve";
+            var gasket = $"{_marker} E2E gasket";
+            var actuator = $"{_marker} E2E actuator";
+            var cert = $"{_marker} E2E certificate";
+            var pr = NewPr("e2e", (valve, 10m), (gasket, 20m), (actuator, 2m), (cert, 1m));
+            await repo.SaveAsync(pr);
+            pr = await Reload(repo, pr.Id);
+
+            var gulfName = $"{_marker}-Gulf Valves";
+            var model = HostServices?.GetService<PrListPageModel>();
+            if (model == null)
+            {
+                Failures.Add("SKIPPED 09h (window part): the PR board page model was not available from the container.");
+                return;
+            }
+
+            // 1. The quote window, as the user fills it in.
+            await OnUiAsync(async () =>
+            {
+                await model.OpenAddRfqModalAsync(pr);
+                model.NewRfqVendor = gulfName;
+                model.NewRfqNo = $"{_marker}-rfq-gulf";
+                model.NewRfqCurrency = "AED";
+                model.NewRfqVatType = "5%";
+                model.NewRfqFreight = 600m;
+                RfqItem L(string name) => model.EditingRfqItems.Single(i => i.ItemName == name);
+                L(valve).QuotedUnitPriceText = "850 aed";
+                Assert(L(valve).QuotedUnitPrice == 850m && L(valve).Currency is null && !L(valve).HasOverride,
+                    $"09h: '850 aed' on an AED quote follows the quote; got {L(valve).Currency}");
+                L(gasket).QuotedUnitPriceText = "45";
+                L(actuator).QuotedUnitPriceText = "1240 usd";
+                L(actuator).VatType = "RC";
+                L(cert).QuotedUnitPriceText = "300";
+                L(cert).VatType = "V0";
+                Assert(L(actuator).Currency == "USD" && L(actuator).TagText == "USD · RC", $"09h: typing 1240 usd tags the line; got '{L(actuator).TagText}'");
+                Assert(!model.ShowEditingRfqRates && model.EditingRfqRates.Single().Currency == "USD" && model.EditingRfqRates.Single().Rate is > 0m,
+                    "09h: the USD rate comes from Settings, with no box to show");
+                model.EditingRfqRates.Single().Rate = 3.6725m;
+                Assert(model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,907.80", $"09h: the window totals 19,907.80; got {model.FormattedCalculatedRfqGrandTotal}");
+                Assert(model.RfqLedgerTaxable == "19,407.80" && model.RfqLedgerVatLabel == "VAT charged" && model.RfqLedgerVat == "500.00",
+                    $"09h: taxable and VAT charged; got {model.RfqLedgerTaxable} / {model.RfqLedgerVatLabel} / {model.RfqLedgerVat}");
+                Assert(model.HasRfqLedgerRc && model.RfqLedgerRc == "(455.39)", $"09h: reverse charge reported; got {model.RfqLedgerRc}");
+                Assert(model.RfqLedgerPay == "Pay the vendor AED 10,800.00 + USD 2,480.00", $"09h: pay line; got '{model.RfqLedgerPay}'");
+                await model.SaveNewRfqCommand.ExecuteAsync(null);
+                Assert(!model.IsAddRfqModalVisible, "09h: the quote saved and the window closed");
+            });
+
+            var rival = NewRfq(pr, "Emirates Flow");
+            rival.Items.Add(NewRfqLine(pr.Items[0], 880m));
+            rival.Items.Add(NewRfqLine(pr.Items[1], 42m));
+            rival.Items.Add(NewRfqLine(pr.Items[2], 4700m));
+            rival.Items.Add(NewRfqLine(pr.Items[3], 250m));
+            await repo.SaveRfqAsync(rival);
+            await AssertDerivedDataFreshAsync(db, "after the window saved a mixed quote");
+
+            // 2. Read back: the totals, the overrides and the rate.
+            pr = await Reload(repo, pr.Id);
+            var gulf = pr.Rfqs.Single(r => r.Vendor == gulfName);
+            var rivalRead = pr.Rfqs.Single(r => r.Id == rival.Id);
+            Assert(gulf.DisplayTotalAmount == 19907.80m && rivalRead.DisplayTotalAmount == 20254.50m,
+                $"09h: totals 19,907.80 and 20,254.50; got {gulf.DisplayTotalAmount} and {rivalRead.DisplayTotalAmount}");
+            Assert(gulf.Rates == "USD=3.6725", $"09h: the quote keeps its rate; got '{gulf.Rates}'");
+            var gAct = gulf.Items.Single(i => i.ItemName == actuator);
+            Assert(gAct.Currency == "USD" && gAct.VatType == "RC", $"09h: the actuator stays USD/RC; got {gAct.Currency}/{gAct.VatType}");
+            Assert(gulf.Items.Single(i => i.ItemName == valve) is { Currency: null, VatType: null }, "09h: a following line saves as following");
+            Assert(gulf.FormattedDisplayAmount == "≈ AED 19,907.80" && gulf.VatBadgeText == "Mixed VAT", $"09h: the card reads {gulf.FormattedDisplayAmount} / {gulf.VatBadgeText}");
+
+            // 3. Reopened, the window shows the saved rate (not today's Settings) and the same total.
+            await OnUiAsync(() =>
+            {
+                model.OpenEditRfqModal(gulf);
+                Assert(model.EditingRfqRates.Single().Rate == 3.6725m, $"09h: reopening keeps the saved rate; got {model.EditingRfqRates.Single().Rate}");
+                Assert(model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,907.80", $"09h: and the total; got {model.FormattedCalculatedRfqGrandTotal}");
+                model.EditingRfqItems.Single(i => i.ItemName == actuator).Currency = null;
+                Assert(model.EditingRfqRates.Count == 0, "09h: with no USD line left the rate row goes");
+                model.CloseAddRfqModal();
+                return Task.CompletedTask;
+            });
+            Assert(PrListPageModel.MissingRateMessage(new[] { new QuoteRateRow { Currency = "USD", MainCurrency = "AED", Rate = null } })
+                   == "Enter the exchange rate for USD: how many AED is 1 USD.", "09h: a missing rate stops the save with a plain message");
+
+            // 4. The PCR: the USD line in USD, the VAT charged, the reverse charge on its own row, both totals in AED.
+            var pcr = new PriceComparisonRequest { Id = Guid.NewGuid(), PrId = pr.Id, PcrNo = $"{_marker}-PCR-E2E", CreatedAt = DateTime.Now };
+            var both = new List<RequestForQuotation> { gulf, rivalRead };
+            var pdfBytes = Procure.Services.Export.PcrPdfExporter.GeneratePdf(pr, pcr, both, "flow check");
+            var pdf = System.Text.Encoding.Latin1.GetString(pdfBytes);
+            Assert(pdf.Contains("(USD) Tj") && pdf.Contains("(1,240.00) Tj") && !pdf.Contains("(Mixed) Tj")
+                && pdf.Contains("(5%) Tj") && pdf.Contains("(Reverse Charge VAT) Tj") && pdf.Contains("(1 USD = 3.6725 AED) Tj"),
+                "09h: the PCR PDF prints the USD line, the VAT charged, the reverse charge and the rate");
+            Assert(pdf.Contains("(19,907.80) Tj") && pdf.Contains("(20,254.50) Tj"), "09h: and both totals");
+            var xlsx = Procure.Services.Export.PcrExcelExporter.GenerateExcel(pr, pcr, both, "flow check");
+            Assert(xlsx.Length > 0, "09h: the PCR spreadsheet exports");
+            File.WriteAllBytes(Path.Combine(DatabaseConstants.DatabaseDirectory, "flow-mixed-pcr.pdf"), pdfBytes);
+            File.WriteAllBytes(Path.Combine(DatabaseConstants.DatabaseDirectory, "flow-mixed-pcr.xlsx"), xlsx);
+
+            // 5. The PO window's card, saved as the window saves it.
+            var card = new PoRfqSelection(gulf, pr) { PoNo = $"{_marker}-PO-E2E" };
+            card.UseSettingsRates("AED", new Dictionary<string, decimal> { ["USD"] = 3.60m });
+            Assert(card.RateRows.Single().Rate == 3.6725m, $"09h: the PO card takes the quote's rate over Settings'; got {card.RateRows.Single().Rate}");
+            Assert(card.IsMixed && !card.IsBaseEditable && card.DisplayTotalAmount == 19907.80m, $"09h: the PO card totals 19,907.80 with the base worked out; got {card.DisplayTotalAmount}");
+            var po = new PurchaseOrder { Id = Guid.NewGuid(), PrId = pr.Id, LinkedRfqId = gulf.Id, Status = PoStatus.Raised, Date = DateTime.Today };
+            PrListPageModel.ApplySelectionToPoForTest(card, po);
+            await repo.SavePoAsync(po);
+            pr = await Reload(repo, pr.Id);
+            var poRead = pr.Pos.Single(p => p.Id == po.Id);
+            Assert(poRead.Value == 19907.80m && poRead.Rates == "USD=3.6725", $"09h: the PO is 19,907.80 at USD=3.6725; got {poRead.Value} '{poRead.Rates}'");
+            var pAct = poRead.Items.Single(i => i.ItemName == actuator);
+            Assert(pAct.Currency == "USD" && pAct.VatType == "RC", $"09h: the PO's actuator line is USD/RC; got {pAct.Currency}/{pAct.VatType}");
+            Assert(poRead.Items.Single(i => i.ItemName == valve) is { Currency: null, VatType: null }, "09h: a following PO line saves as following");
+            Assert(poRead.FormattedValue.StartsWith("≈ "), $"09h: the PO's value reads as converted; got {poRead.FormattedValue}");
+
+            // 6. The quote's actuator moves to 5%: the order line follows and the order re-totals by the same rule.
+            gulf = pr.Rfqs.Single(r => r.Id == gulf.Id);
+            var before = gulf.Items.Select(i => new RfqItem { Id = i.Id, ItemName = i.ItemName, Unit = i.Unit, Quantity = i.Quantity,
+                QuotedUnitPrice = i.QuotedUnitPrice, Discount = i.Discount, Currency = i.Currency, VatType = i.VatType }).ToList();
+            gulf.Items.Single(i => i.ItemName == actuator).VatType = null;
+            await repo.SaveRfqAsync(gulf);
+            await OnUiAsync(async () => await model.RunOrderSyncForTestAsync(pr, gulf, before));
+            pr = await Reload(repo, pr.Id);
+            poRead = pr.Pos.Single(p => p.Id == po.Id);
+            Assert(poRead.Items.Single(i => i.ItemName == actuator).VatType is null && poRead.Value == 20363.19m,
+                $"09h: the order follows the quote to 5% and re-totals to 20,363.19; got {poRead.Items.Single(i => i.ItemName == actuator).VatType} {poRead.Value}");
+
+            // 7. Remembered in USD: the last price paid, and the supplier history in the local currency.
+            var later = NewPr("e2e-later", (actuator, 1m));
+            await repo.SaveAsync(later);
+            var paid = (await repo.GetLastPaidPricesAsync(new[] { actuator }, new[] { later.Id })).Values.FirstOrDefault();
+            Assert(paid?.Price == 1240m && paid.Currency == "USD", $"09h: the last price paid for the actuator is USD 1,240; got {paid?.Currency} {paid?.Price}");
+            var now = MonthIndex.Of(DateTime.Today);
+            var detail = await new SupplierRepository(db).GetItemDetailAsync(actuator.ToLowerInvariant(),
+                new PriceContext(now - 11, now, "AED", new Dictionary<string, decimal> { ["AED"] = 1m, ["USD"] = 3.6725m }));
+            var gulfRank = detail?.Suppliers.FirstOrDefault(s => s.Name == gulfName);
+            var expected = PriceAnalysis.Money("AED", (double)(1240m * 3.6725m));
+            Assert(gulfRank?.LatestText.StartsWith(expected) == true, $"09h: price history converts the USD quote ({expected}); got '{gulfRank?.LatestText}'");
+
+            // 8. One vendor quote across two PRs: each PR's copy keeps the rate its own lines need, and a
+            //    base in its own currency.
+            var prA = NewPr("e2e-batch-a", ($"{_marker} E2E batch valve", 10m));
+            var prB = NewPr("e2e-batch-b", ($"{_marker} E2E batch actuator", 2m));
+            await repo.SaveAsync(prA);
+            await repo.SaveAsync(prB);
+            prA = await Reload(repo, prA.Id);
+            prB = await Reload(repo, prB.Id);
+            var bValve = NewRfqLine(prA.Items[0], 850m); bValve.Notes = prA.PrNo;
+            var bAct = NewRfqLine(prB.Items[0], 1240m); bAct.Notes = prB.PrNo; bAct.Currency = "USD"; bAct.VatType = "RC";
+            var template = NewRfq(prA, "batch");
+            template.Rates = "USD=3.6725";
+            template.QuoteAmount = 8500m + 9107.80m;
+            await repo.CreateBatchRfqAsync(new List<PurchaseRequisition> { prA, prB }, template, new[] { bValve, bAct });
+            var qA = (await Reload(repo, prA.Id)).Rfqs.Single();
+            var qB = (await Reload(repo, prB.Id)).Rfqs.Single();
+            Assert(qB.Rates == "USD=3.6725" && qA.Rates == "", $"09h: batch copies keep the rate their lines need; got A '{qA.Rates}', B '{qB.Rates}'");
+            Assert(qB.QuoteAmount == 9107.80m && qA.QuoteAmount == 8500m, $"09h: and a base in AED; got A {qA.QuoteAmount}, B {qB.QuoteAmount}");
+            Assert(qB.Items.Single() is { Currency: "USD", VatType: "RC" } && qB.DisplayTotalAmount == 9107.80m,
+                $"09h: B's line stays USD/RC and totals 9,107.80; got {qB.DisplayTotalAmount}");
+            await AssertDerivedDataFreshAsync(db, "after the mixed quote end to end");
+        }
+
+        /// <summary>Freight, other charges and discount with their own currency and VAT, through every place
+        /// that stores, totals, copies or prints a quote or a PO.</summary>
+        private static async Task ChargesEndToEndAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
+        {
+            var valve = $"{_marker} CHG valve";
+            var gasket = $"{_marker} CHG gasket";
+            var actuator = $"{_marker} CHG actuator";
+            var cert = $"{_marker} CHG certificate";
+            var pr = NewPr("charges", (valve, 10m), (gasket, 20m), (actuator, 2m), (cert, 1m));
+            await repo.SaveAsync(pr);
+            pr = await Reload(repo, pr.Id);
+
+            // 1. Stored and read back. Lines AED 8,500 at 5%; freight USD 200 RC; other 150 at 0%; discount
+            //    EUR 50 RC with no EUR RC lines to come off, so all of it (EUR 50 = AED 200) goes unused.
+            var stored = NewRfq(pr, "chg-store");
+            stored.Currency = "AED"; stored.VatType = "5%"; stored.Rates = "EUR=4;USD=3.6725";
+            stored.Items.Add(NewRfqLine(pr.Items[0], 850m));
+            stored.Freight = 200m; stored.FreightCurrency = "USD"; stored.FreightVatType = "RC";
+            stored.OtherCharges = 150m; stored.OtherChargesVatType = "V0";
+            stored.Discount = 50m; stored.DiscountCurrency = "EUR"; stored.DiscountVatType = "RC";
+            await repo.SaveRfqAsync(stored);
+            var back = (await Reload(repo, pr.Id)).Rfqs.Single(r => r.Id == stored.Id);
+            Assert(back is { FreightCurrency: "USD", FreightVatType: "RC", OtherChargesCurrency: null, OtherChargesVatType: "V0", DiscountCurrency: "EUR", DiscountVatType: "RC" },
+                $"09i: a quote's charges keep their currency and VAT; got {back.FreightCurrency}/{back.FreightVatType} {back.OtherChargesCurrency}/{back.OtherChargesVatType} {back.DiscountCurrency}/{back.DiscountVatType}");
+            Assert(back.DisplayTotalAmount == 9809.50m && back.Totals.UnusedDiscount == 200m && back.ReverseChargeVatAmount == 36.725m,
+                $"09i: read back it totals 9,809.50 with AED 200 of discount unused and RC 36.725; got {back.DisplayTotalAmount} / {back.Totals.UnusedDiscount} / {back.ReverseChargeVatAmount}");
+            var storedPo = new PurchaseOrder
+            {
+                Id = Guid.NewGuid(), PrId = pr.Id, LinkedRfqId = stored.Id, PoNo = $"{_marker}-PO-CHG-STORE", Vendor = stored.Vendor,
+                Status = PoStatus.Raised, Date = DateTime.Today, Currency = "AED", VatType = "5%", BaseAmount = 8500m, Value = 9809.50m,
+                Rates = "EUR=4;USD=3.6725", Freight = 200m, FreightCurrency = "USD", FreightVatType = "RC",
+                OtherCharges = 150m, OtherChargesVatType = "V0", Discount = 50m, DiscountCurrency = "EUR", DiscountVatType = "RC",
+            };
+            await repo.SavePoAsync(storedPo);
+            var poBack = (await Reload(repo, pr.Id)).Pos.Single(p => p.Id == storedPo.Id);
+            Assert(poBack is { FreightCurrency: "USD", FreightVatType: "RC", OtherChargesCurrency: null, OtherChargesVatType: "V0", DiscountCurrency: "EUR", DiscountVatType: "RC" },
+                $"09i: a PO's charges keep their currency and VAT; got {poBack.FreightCurrency}/{poBack.FreightVatType} {poBack.OtherChargesVatType} {poBack.DiscountCurrency}/{poBack.DiscountVatType}");
+            await repo.DeletePoAsync(storedPo.Id);
+            await repo.DeleteRfqAsync(stored.Id);
+            pr = await Reload(repo, pr.Id);
+
+            var model = HostServices?.GetService<PrListPageModel>();
+            if (model == null)
+            {
+                Failures.Add("SKIPPED 09i (window part): the PR board page model was not available from the container.");
+                return;
+            }
+            var gulfName = $"{_marker}-CHG Gulf";
+
+            // 2. The quote window: the design's worked example, typed as the user would.
+            await OnUiAsync(async () =>
+            {
+                await model.OpenAddRfqModalAsync(pr);
+                model.NewRfqVendor = gulfName;
+                model.NewRfqNo = $"{_marker}-rfq-chg";
+                model.NewRfqCurrency = "AED";
+                model.NewRfqVatType = "5%";
+                RfqItem L(string name) => model.EditingRfqItems.Single(i => i.ItemName == name);
+                L(valve).QuotedUnitPriceText = "850";
+                L(gasket).QuotedUnitPriceText = "45";
+                L(actuator).QuotedUnitPriceText = "1240 usd";
+                L(actuator).VatType = "RC";
+                L(cert).QuotedUnitPriceText = "300";
+                L(cert).VatType = "V0";
+                model.NewRfqFreight = 200m;
+                model.RfqFreightTag.Currency = "USD";
+                model.RfqFreightTag.VatType = "RC";
+                model.NewRfqOtherCharges = 150m;
+                model.RfqOtherTag.VatType = "V0";
+                model.NewRfqDiscount = 400m;
+                model.EditingRfqRates.Single().Rate = 3.6725m;
+                Assert(model.RfqFreightTag is { TagText: "USD · RC", Label: "Freight (USD)" } && model.RfqOtherTag.TagText == "0%" && !model.RfqDiscountTag.HasOverride,
+                    $"09i: the charge buttons read USD · RC / 0% / As quote; got '{model.RfqFreightTag.TagText}' '{model.RfqFreightTag.Label}' '{model.RfqOtherTag.TagText}'");
+                Assert(model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,742.30", $"09i: the window totals 19,742.30; got {model.FormattedCalculatedRfqGrandTotal}");
+                Assert(model.RfqLedgerTaxable == "19,292.30" && model.RfqLedgerVat == "450.00" && model.RfqLedgerRc == "(492.12)",
+                    $"09i: taxable / VAT / RC; got {model.RfqLedgerTaxable} / {model.RfqLedgerVat} / {model.RfqLedgerRc}");
+                Assert(model.RfqLedgerFreight == "+ 734.50" && model.RfqLedgerFreightDetail == "USD 200.00 · RC"
+                       && model.RfqLedgerOther == "+ 150.00" && model.RfqLedgerOtherDetail == "0%" && model.RfqLedgerDiscount == "- 400.00" && model.RfqLedgerDiscountDetail == "",
+                    $"09i: ledger charges; got '{model.RfqLedgerFreight}' '{model.RfqLedgerFreightDetail}' '{model.RfqLedgerOther}' '{model.RfqLedgerOtherDetail}' '{model.RfqLedgerDiscount}'");
+                Assert(model.RfqLedgerPay == "Pay the vendor AED 9,900.00 + USD 2,680.00", $"09i: pay line; got '{model.RfqLedgerPay}'");
+                Assert(!model.HasRfqLedgerUnusedDiscount, "09i: nothing unused");
+
+                // A charge in a currency no line uses gets its own rate row, and loses it again.
+                model.RfqOtherTag.Currency = "EUR";
+                Assert(model.EditingRfqRates.Select(r => r.Currency).SequenceEqual(new[] { "USD", "EUR" }) && model.EditingRfqRates[1].Rate is > 0m,
+                    "09i: EUR other charges add a EUR rate row from Settings");
+                model.RfqOtherTag.Currency = null;
+                Assert(model.EditingRfqRates.Single().Currency == "USD", "09i: and the EUR row goes with it");
+
+                // 3. Switching the quote to a currency or VAT that a line or charge already has: those follow at once.
+                model.NewRfqCurrency = "USD";
+                Assert(L(actuator).Currency is null && model.RfqFreightTag.Currency is null && model.EditingRfqRates.Count == 0,
+                    $"09i: on a USD quote the USD line and freight follow it, no rate row; got {L(actuator).Currency} / {model.RfqFreightTag.Currency} / {model.EditingRfqRates.Count}");
+                model.NewRfqCurrency = "AED";
+                model.NewRfqVatType = "RC";
+                Assert(L(actuator).VatType is null && model.RfqFreightTag.VatType is null && L(cert).VatType == "V0",
+                    "09i: on an RC quote the RC line and freight follow it; the 0% line stays 0%");
+                model.NewRfqVatType = "5%";
+                L(actuator).Currency = "USD"; L(actuator).VatType = "RC";
+                model.RfqFreightTag.Currency = "USD"; model.RfqFreightTag.VatType = "RC";
+                model.EditingRfqRates.Single().Rate = 3.6725m;
+                Assert(model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,742.30", $"09i: set back, 19,742.30 again; got {model.FormattedCalculatedRfqGrandTotal}");
+
+                // 4. A discount set to its own currency and VAT: its % is of those lines; too big, the rest is named.
+                Assert(model.RfqDiscountPercentBase == model.CalculatedRfqBaseTotal, "09i: a discount that follows the quote is a % of the whole base");
+                model.RfqDiscountTag.Currency = "USD"; model.RfqDiscountTag.VatType = "RC";
+                Assert(model.RfqDiscountPercentBase == 2480m, $"09i: a USD RC discount is a % of the USD RC lines (2,480); got {model.RfqDiscountPercentBase}");
+                model.NewRfqDiscount = 3000m;
+                Assert(model.HasRfqLedgerUnusedDiscount && model.RfqLedgerUnusedDiscount.Contains("AED 1,175.20"),
+                    $"09i: USD 3,000 off USD 2,680 leaves USD 320 = AED 1,175.20 unused; got '{model.RfqLedgerUnusedDiscount}'");
+                model.RfqDiscountTag.Currency = null; model.RfqDiscountTag.VatType = null;
+                model.NewRfqDiscount = 400m;
+                Assert(!model.HasRfqLedgerUnusedDiscount && model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,742.30", "09i: back to the example");
+
+                await model.SaveNewRfqCommand.ExecuteAsync(null);
+                Assert(!model.IsAddRfqModalVisible, "09i: the quote saved and the window closed");
+            });
+            pr = await Reload(repo, pr.Id);
+            var gulf = pr.Rfqs.Single(r => r.Vendor == gulfName);
+            Assert(gulf is { FreightCurrency: "USD", FreightVatType: "RC", OtherChargesCurrency: null, OtherChargesVatType: "V0", DiscountCurrency: null, DiscountVatType: null }
+                   && gulf.Rates == "USD=3.6725" && gulf.DisplayTotalAmount == 19742.30m,
+                $"09i: saved with its charges and rate, totalling 19,742.30; got {gulf.FreightCurrency}/{gulf.FreightVatType} '{gulf.Rates}' {gulf.DisplayTotalAmount}");
+            await OnUiAsync(() =>
+            {
+                model.OpenEditRfqModal(gulf);
+                Assert(model.RfqFreightTag.TagText == "USD · RC" && model.RfqOtherTag.TagText == "0%" && model.EditingRfqRates.Single().Rate == 3.6725m
+                       && model.FormattedCalculatedRfqGrandTotal == "≈ AED 19,742.30",
+                    $"09i: reopened, the charges, rate and total are as saved; got '{model.RfqFreightTag.TagText}' {model.FormattedCalculatedRfqGrandTotal}");
+                model.CloseAddRfqModal();
+                return Task.CompletedTask;
+            });
+
+            // 5. The PO window's card from the example: the charges come with their currency and VAT.
+            var card = new PoRfqSelection(gulf, pr) { PoNo = $"{_marker}-PO-CHG" };
+            card.UseSettingsRates("AED", new Dictionary<string, decimal> { ["USD"] = 3.60m, ["EUR"] = 4.1m });
+            Assert(card.FreightTag is { Currency: "USD", VatType: "RC", TagText: "USD · RC", Label: "Freight (USD)" } && card.OtherTag.VatType == "V0" && !card.DiscountTag.HasOverride,
+                $"09i: the PO card's charges come from the quote; got '{card.FreightTag.TagText}' '{card.OtherTag.TagText}' '{card.DiscountTag.TagText}'");
+            Assert(card.DisplayTotalAmount == 19742.30m && card.RateRows.Single().Rate == 3.6725m,
+                $"09i: the PO card totals 19,742.30 at the quote's rate; got {card.DisplayTotalAmount} / {card.RateRows.Count} rows");
+            card.OtherTag.Currency = "EUR";
+            Assert(card.RateRows.Select(r => r.Currency).SequenceEqual(new[] { "USD", "EUR" }) && card.RateRows[1].Rate == 4.1m,
+                $"09i: EUR other charges add a EUR rate row on the card, from Settings; got {string.Join(",", card.RateRows.Select(r => r.Currency + "=" + r.Rate))}");
+            card.OtherTag.Currency = null;
+            Assert(card.RateRows.Count == 1 && card.DisplayTotalAmount == 19742.30m, "09i: and it goes again");
+            card.VatType = "RC";
+            Assert(card.FreightTag is { Currency: "USD", VatType: null } && card.OtherTag.VatType == "V0", "09i: a card switched to RC: the RC freight follows it, the 0% charge stays");
+            card.VatType = "5%";
+            card.FreightTag.VatType = "RC";
+            var po = new PurchaseOrder { Id = Guid.NewGuid(), PrId = pr.Id, LinkedRfqId = gulf.Id, Status = PoStatus.Raised, Date = DateTime.Today };
+            PrListPageModel.ApplySelectionToPoForTest(card, po);
+            await repo.SavePoAsync(po);
+            pr = await Reload(repo, pr.Id);
+            var poRead = pr.Pos.Single(p => p.Id == po.Id);
+            Assert(poRead is { Value: 19742.30m, Rates: "USD=3.6725", FreightCurrency: "USD", FreightVatType: "RC", OtherChargesCurrency: null, OtherChargesVatType: "V0", DiscountCurrency: null, DiscountVatType: null },
+                $"09i: the PO saves 19,742.30 at USD=3.6725 with the freight USD/RC; got {poRead.Value} '{poRead.Rates}' {poRead.FreightCurrency}/{poRead.FreightVatType} {poRead.OtherChargesVatType}");
+            var editCard = new PoRfqSelection(poRead, gulf, pr);
+            Assert(editCard.FreightTag.TagText == "USD · RC" && editCard.OtherTag.TagText == "0%" && editCard.DisplayTotalAmount == 19742.30m,
+                $"09i: the PO reopened reads its own charges; got '{editCard.FreightTag.TagText}' {editCard.DisplayTotalAmount}");
+
+            // A quote with no lines, or with one currency of lines, and a USD freight: the base stays typeable.
+            var lump = new RequestForQuotation { Id = Guid.NewGuid(), Vendor = "lump", Currency = "AED", VatType = "5%", QuoteAmount = 1000m, Freight = 100m, FreightCurrency = "USD", Rates = "USD=3.6725" };
+            var lumpCard = new PoRfqSelection(lump);
+            Assert(lumpCard.IsBaseEditable && lumpCard.FormattedDisplayAmount == "≈ AED 1,435.61" && lumpCard.UsedRatesText == "USD=3.6725",
+                $"09i: a lump-sum card with USD freight converts it and saves its rate; got {lumpCard.IsBaseEditable} '{lumpCard.FormattedDisplayAmount}' '{lumpCard.UsedRatesText}'");
+
+            // 6. The quote's valve goes 850 -> 900: the open PO re-totals by the same rule, its freight still USD/RC.
+            gulf = pr.Rfqs.Single(r => r.Id == gulf.Id);
+            var before = gulf.Items.Select(i => new RfqItem { Id = i.Id, ItemName = i.ItemName, Unit = i.Unit, Quantity = i.Quantity,
+                QuotedUnitPrice = i.QuotedUnitPrice, Discount = i.Discount, Currency = i.Currency, VatType = i.VatType }).ToList();
+            gulf.Items.Single(i => i.ItemName == valve).QuotedUnitPrice = 900m;
+            await repo.SaveRfqAsync(gulf);
+            await OnUiAsync(async () => await model.RunOrderSyncForTestAsync(pr, gulf, before));
+            pr = await Reload(repo, pr.Id);
+            poRead = pr.Pos.Single(p => p.Id == po.Id);
+            Assert(poRead is { Value: 20267.30m, Rates: "USD=3.6725", FreightCurrency: "USD", FreightVatType: "RC", OtherChargesVatType: "V0" },
+                $"09i: the order re-totals to 20,267.30 with its charges as they were; got {poRead.Value} '{poRead.Rates}' {poRead.FreightCurrency}/{poRead.FreightVatType}");
+
+            // 7. One PO for two PRs: each PR's part keeps the freight's currency and VAT, and adds up by the rule.
+            var combVendor = $"{_marker}-CHG Combined";
+            var prC = NewPr("chg-comb-c", ($"{_marker} CHG comb bolt", 10m));
+            var prD = NewPr("chg-comb-d", ($"{_marker} CHG comb nut", 5m));
+            await repo.SaveAsync(prC);
+            await repo.SaveAsync(prD);
+            foreach (var (target, price) in new[] { (prC, 100m), (prD, 200m) })
+            {
+                var q = NewRfq(await Reload(repo, target.Id), "chg-comb");
+                q.Vendor = combVendor; q.Currency = "AED"; q.VatType = "5%"; q.Rates = "USD=3.6725";
+                q.Items.Add(NewRfqLine(target.Items[0], price));
+                q.Freight = 100m; q.FreightCurrency = "USD"; q.FreightVatType = "RC";
+                await repo.SaveRfqAsync(q);
+            }
+            prC = await Reload(repo, prC.Id);
+            prD = await Reload(repo, prD.Id);
+            Assert(prC.Rfqs.Single().DisplayTotalAmount == 1417.25m, $"09i: each part quote is AED 1,050 + USD 100 RC = 1,417.25; got {prC.Rfqs.Single().DisplayTotalAmount}");
+            await repo.CreateBatchPoAsync(new List<PurchaseRequisition> { prC, prD },
+                new PurchaseOrder { PoNo = $"{_marker}-PO-CHG-COMB", Vendor = combVendor, Value = 2834.50m, Status = PoStatus.Raised, Currency = "AED", Date = DateTime.Today });
+            foreach (var part in new[] { prC, prD })
+            {
+                var cpo = (await Reload(repo, part.Id)).Pos.Single();
+                var redo = QuoteMath.Compute(cpo.Currency, cpo.VatType, new[] { new MoneyLine(cpo.BaseAmount ?? 0m, null, null) }, cpo.MoneyCharges(), QuoteMath.ParseRates(cpo.Rates)).Total;
+                Assert(cpo is { Value: 1417.25m, Freight: 100m, FreightCurrency: "USD", FreightVatType: "RC" } && redo == cpo.Value,
+                    $"09i: the combined PO's part keeps USD/RC freight and adds up ({redo}); got {cpo.Value} {cpo.Freight} {cpo.FreightCurrency}/{cpo.FreightVatType}");
+            }
+
+            // 8. One quote shared by two PRs: a USD discount goes only to the PR with USD lines; the EUR freight
+            //    splits by base share and keeps EUR; each copy's rates are what its own lines and charges use.
+            var prE = NewPr("chg-shared-e", ($"{_marker} CHG shared valve", 10m), ($"{_marker} CHG shared pump", 1m));
+            var prF = NewPr("chg-shared-f", ($"{_marker} CHG shared gasket", 20m));
+            await repo.SaveAsync(prE);
+            await repo.SaveAsync(prF);
+            prE = await Reload(repo, prE.Id);
+            prF = await Reload(repo, prF.Id);
+            var sValve = NewRfqLine(prE.Items[0], 850m); sValve.Notes = prE.PrNo;
+            var sPump = NewRfqLine(prE.Items[1], 500m); sPump.Notes = prE.PrNo; sPump.Currency = "USD";
+            var sGasket = NewRfqLine(prF.Items[0], 45m); sGasket.Notes = prF.PrNo;
+            var shared = NewRfq(prE, "chg-shared");
+            shared.Currency = "AED"; shared.VatType = "5%"; shared.Rates = "EUR=4;USD=3.6725";
+            shared.QuoteAmount = 8500m + 1836.25m + 900m;
+            shared.Discount = 100m; shared.DiscountCurrency = "USD";
+            shared.Freight = 60m; shared.FreightCurrency = "EUR";
+            await repo.CreateBatchRfqAsync(new List<PurchaseRequisition> { prE, prF }, shared, new[] { sValve, sPump, sGasket });
+            var qE = (await Reload(repo, prE.Id)).Rfqs.Single();
+            var qF = (await Reload(repo, prF.Id)).Rfqs.Single();
+            Assert(qE is { Discount: 100m, DiscountCurrency: "USD" } && qF.Discount is null && qF.DiscountCurrency is null,
+                $"09i: the USD discount goes whole to the PR with the USD line; got E {qE.Discount} {qE.DiscountCurrency}, F {qF.Discount} {qF.DiscountCurrency}");
+            Assert(qE.Freight == 55.19m && qF.Freight == 4.81m && qE.FreightCurrency == "EUR" && qF.FreightCurrency == "EUR",
+                $"09i: the EUR freight splits 55.19 / 4.81 by base and stays EUR; got {qE.Freight} {qE.FreightCurrency} / {qF.Freight} {qF.FreightCurrency}");
+            Assert(QuoteMath.ParseRates(qE.Rates) is { Count: 2 } re && re["USD"] == 3.6725m && re["EUR"] == 4m && qF.Rates == "EUR=4",
+                $"09i: E keeps the USD and EUR rates, F only EUR; got E '{qE.Rates}', F '{qF.Rates}'");
+            var whole = QuoteMath.Compute("AED", "5%", new[] { sValve, sPump, sGasket }.Select(i => new MoneyLine(i.LineTotal, i.Currency, i.VatType)),
+                QuoteMath.Charges(60m, "EUR", null, 0m, null, null, 100m, "USD", null), QuoteMath.ParseRates(shared.Rates)).Total;
+            Assert(Math.Abs(qE.DisplayTotalAmount + qF.DisplayTotalAmount - whole) <= 0.02m,
+                $"09i: the two copies add up to the whole quote ({whole:N2}); got {qE.DisplayTotalAmount} + {qF.DisplayTotalAmount}");
+
+            // The shared-quote window: the same buttons, rates and discount note; closed, it forgets them.
+            await OnUiAsync(() =>
+            {
+                model.IsBatchRfqModalVisible = true;
+                model.BatchEditingRfqItems.Clear();
+                model.BatchRfqCurrency = "AED"; model.BatchRfqVatType = "5%";
+                model.BatchRfqQuoteAmount = 1000m; model.BatchRfqFreight = 100m; model.BatchRfqOtherCharges = null; model.BatchRfqDiscount = null;
+                model.BatchRfqFreightTag.Currency = "USD";
+                model.BatchRfqRates.Single().Rate = 3.6725m;
+                Assert(model.BatchRfqFreightTag.Label == "Freight (USD)" && model.FormattedCalculatedBatchRfqGrandTotal == "≈ AED 1,435.61",
+                    $"09i: shared window: USD freight converts into the total; got '{model.BatchRfqFreightTag.Label}' {model.FormattedCalculatedBatchRfqGrandTotal}");
+                // At 5% a USD discount comes off the USD 5% freight, as a discount always came off freight; at RC
+                // it has nothing to come off.
+                model.BatchRfqDiscountTag.Currency = "USD";
+                model.BatchRfqDiscount = 50m;
+                Assert(!model.HasBatchRfqUnusedDiscount && model.FormattedCalculatedBatchRfqGrandTotal == "≈ AED 1,242.81",
+                    $"09i: shared window: USD 50 off the USD 100 freight; got '{model.BatchRfqUnusedDiscount}' {model.FormattedCalculatedBatchRfqGrandTotal}");
+                model.BatchRfqDiscountTag.VatType = "RC";
+                Assert(model.BatchRfqDiscountPercentBase == 0m && model.HasBatchRfqUnusedDiscount && model.BatchRfqUnusedDiscount.Contains("AED 183.63"),
+                    $"09i: shared window: a USD RC discount with no USD RC lines is all unused (AED 183.63); got {model.BatchRfqDiscountPercentBase} '{model.BatchRfqUnusedDiscount}'");
+                model.BatchRfqCurrency = "USD";
+                Assert(model.BatchRfqFreightTag.Currency is null && model.BatchRfqDiscountTag.Currency is null, "09i: shared window: switched to USD, the USD charges follow it");
+                model.CloseBatchRfqModal();
+                Assert(!model.BatchRfqFreightTag.HasOverride && !model.BatchRfqDiscountTag.HasOverride, "09i: shared window: closed, the charges follow the quote again");
+                model.BatchRfqDiscount = null; model.BatchRfqFreight = null; model.BatchRfqQuoteAmount = null; model.BatchRfqCurrency = "AED";
+                return Task.CompletedTask;
+            });
+
+            // 9. Merged PRs: the master's quote copies keep each charge's currency and VAT, and each line's.
+            var mA = NewPr("chg-merge-a", ($"{_marker} CHG merge valve", 4m));
+            var mB = NewPr("chg-merge-b", ($"{_marker} CHG merge pump", 1m));
+            await repo.SaveAsync(mA);
+            await repo.SaveAsync(mB);
+            mA = await Reload(repo, mA.Id);
+            mB = await Reload(repo, mB.Id);
+            var qa = NewRfq(mA, "chg-merge-a");
+            qa.Currency = "AED"; qa.VatType = "5%"; qa.Rates = "USD=3.6725";
+            var qaLine = NewRfqLine(mA.Items[0], 100m); qaLine.Currency = "USD"; qaLine.VatType = "RC";
+            qa.Items.Add(qaLine);
+            qa.Freight = 200m; qa.FreightCurrency = "USD"; qa.FreightVatType = "RC";
+            qa.OtherCharges = 150m; qa.OtherChargesVatType = "V0";
+            qa.Discount = 10m; qa.DiscountCurrency = "USD"; qa.DiscountVatType = "RC";
+            await repo.SaveRfqAsync(qa);
+            var qb = NewRfq(mB, "chg-merge-b");
+            qb.Currency = "EUR"; qb.VatType = "RC";
+            qb.Items.Add(NewRfqLine(mB.Items[0], 500m));
+            qb.Freight = 40m;
+            await repo.SaveRfqAsync(qb);
+            var mergeMaster = new PurchaseRequisition
+            {
+                Id = Guid.NewGuid(), PrNo = _marker + "-chg-merge-master", Description = "merged", Requestor = "flow check",
+                ConsolidatedFrom = $"{mA.PrNo}, {mB.PrNo}",
+            };
+            Created.Add(mergeMaster.Id);
+            await repo.MergePrsAsync(new List<PurchaseRequisition> { await Reload(repo, mA.Id), await Reload(repo, mB.Id) }, mergeMaster, copyRfqs: true);
+            var mergedQuotes = (await Reload(repo, mergeMaster.Id)).Rfqs;
+            var ca = mergedQuotes.Single(r => r.Vendor == qa.Vendor);
+            var cb = mergedQuotes.Single(r => r.Vendor == qb.Vendor);
+            Assert(ca is { FreightCurrency: "USD", FreightVatType: "RC", OtherChargesCurrency: null, OtherChargesVatType: "V0", DiscountCurrency: "USD", DiscountVatType: "RC", Rates: "USD=3.6725" }
+                    && ca.Items.Single() is { Currency: "USD", VatType: "RC" },
+                $"09i: a merged copy keeps the charges' and the line's currency and VAT; got {ca.FreightCurrency}/{ca.FreightVatType} {ca.OtherChargesVatType} {ca.DiscountCurrency}/{ca.DiscountVatType} '{ca.Rates}', line {ca.Items.Single().Currency}/{ca.Items.Single().VatType}");
+            Assert(ca.DisplayTotalAmount == qa.DisplayTotalAmount && cb.DisplayTotalAmount == qb.DisplayTotalAmount
+                    && cb is { FreightCurrency: null, FreightVatType: null },
+                $"09i: and totals what the original did; got {ca.DisplayTotalAmount} vs {qa.DisplayTotalAmount}, {cb.DisplayTotalAmount} vs {qb.DisplayTotalAmount}");
+            await repo.SplitMergedPrAsync(mergeMaster.Id);
+            var backA = (await Reload(repo, mA.Id)).Rfqs.Single();
+            Assert(backA is { FreightCurrency: "USD", FreightVatType: "RC", DiscountCurrency: "USD", DiscountVatType: "RC" } && backA.DisplayTotalAmount == qa.DisplayTotalAmount,
+                $"09i: split again, the PR's own quote is as it was; got {backA.FreightCurrency}/{backA.FreightVatType} {backA.DiscountCurrency}/{backA.DiscountVatType} {backA.DisplayTotalAmount}");
+
+            // 10. The quote card says it too, and so does its PCR.
+            var cardPr = await Reload(repo, pr.Id);
+            var quoteCard = cardPr.Rfqs.Single(r => r.Id == gulf.Id);
+            var chgPcr = new PriceComparisonRequest { Id = Guid.NewGuid(), PrId = pr.Id, PcrNo = $"{_marker}-PCR-CHG", CreatedAt = DateTime.Now };
+            var chgPdfBytes = Procure.Services.Export.PcrPdfExporter.GeneratePdf(cardPr, chgPcr, new List<RequestForQuotation> { quoteCard }, "flow check");
+            File.WriteAllBytes(Path.Combine(DatabaseConstants.DatabaseDirectory, "flow-charges-pcr.pdf"), chgPdfBytes);
+            var chgPdf = System.Text.Encoding.Latin1.GetString(chgPdfBytes);
+            Assert(chgPdf.Contains("(200.00) Tj") && chgPdf.Contains("(734.50) Tj") && chgPdf.Contains("(Reverse Charge VAT) Tj") && chgPdf.Contains("(Exchange Rate) Tj"),
+                "09i: the PCR prints the freight in USD, the reverse charge and the rate");
+            var chgSheet = ReadSheetXml(Procure.Services.Export.PcrExcelExporter.GenerateExcel(cardPr, chgPcr, new List<RequestForQuotation> { quoteCard }, "flow check"));
+            Assert(chgSheet.Contains("USD 200.00\n~ AED 734.50\nVAT RC") && chgSheet.Contains(">Reverse Charge VAT<") && chgSheet.Contains(">Exchange Rate<"),
+                "09i: and so does the spreadsheet");
+            Assert(quoteCard.FormattedFreightBadge == "+ USD 200 Freight · RC" && quoteCard.FormattedOtherChargesBadge == "+ AED 150 Other · 0%",
+                $"09i: the card's charge badges; got '{quoteCard.FormattedFreightBadge}' '{quoteCard.FormattedOtherChargesBadge}'");
+            Assert(quoteCard.FinancialBreakdownSummary.Contains("Freight: USD 200 · RC") && quoteCard.FinancialBreakdownSummary.Contains("Other: AED 150 · 0%"),
+                $"09i: the card's breakdown; got '{quoteCard.FinancialBreakdownSummary}'");
+
+            await AssertDerivedDataFreshAsync(db, "after charges in their own currency");
+        }
+
         private static async Task LastPaidPriceFlowAsync(SqliteDatabase db, IPurchaseRequisitionRepository repo)
         {
             var item = $"{_marker} Widget Z";

@@ -70,6 +70,8 @@ public sealed class WinUiClipboardService : IClipboardService
         var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
         pkg.SetText(text);
         Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+        // Without Flush the copied text is gone from the clipboard once Procure closes (Clipboard.Flush docs).
+        try { Windows.ApplicationModel.DataTransfer.Clipboard.Flush(); } catch { /* still pasteable while open */ }
         return Task.CompletedTask;
     }
 }
@@ -127,7 +129,19 @@ public sealed class WinUiDialogService : IDialogService
         _ => ElementTheme.Default,
     };
 
-    private async Task<ContentDialogResult> ShowAsync(string title, object content, string? primary, string? secondary, string close)
+    // Only one ContentDialog can be open at a time, and opening a second one throws (ContentDialog docs).
+    // Two can easily coincide here - an error or a reminder failure while a confirmation is up, the
+    // update notice at launch - so every dialog in the app waits its turn on this gate.
+    private static readonly System.Threading.SemaphoreSlim _oneDialog = new(1, 1);
+
+    internal static async Task<ContentDialogResult> ShowOneAtATimeAsync(ContentDialog dialog)
+    {
+        await _oneDialog.WaitAsync();
+        try { return await dialog.ShowAsync(); }
+        finally { _oneDialog.Release(); }
+    }
+
+    private Task<ContentDialogResult> ShowAsync(string title, object content, string? primary, string? secondary, string close)
     {
         var dialog = new ContentDialog
         {
@@ -139,7 +153,7 @@ public sealed class WinUiDialogService : IDialogService
         };
         if (primary is not null) dialog.PrimaryButtonText = primary;
         if (secondary is not null) dialog.SecondaryButtonText = secondary;
-        return await dialog.ShowAsync();
+        return ShowOneAtATimeAsync(dialog);
     }
 
     /// <summary>Release notes in a dialog: headings, bullets and bold drawn for real, and the body in
@@ -229,7 +243,7 @@ public sealed class WinUiDialogService : IDialogService
             RequestedTheme = Theme,
         };
         list.ItemClick += (_, _) => dialog.Hide();
-        await dialog.ShowAsync();
+        await ShowOneAtATimeAsync(dialog);
         return picked;
     }
 
@@ -402,8 +416,13 @@ public sealed class WinUiAppHost : IAppHost
 
     public void Quit() => Microsoft.UI.Xaml.Application.Current.Exit();
 
-    public Task OpenFileAsync(string path) =>
-        Windows.System.Launcher.LaunchUriAsync(new Uri(path)).AsTask();
+    // Not Launcher.LaunchUriAsync: its docs say it cannot open file:/// URIs on the local computer and
+    // reports that only by returning false, so the exported CSV quietly never opened.
+    public Task OpenFileAsync(string path)
+    {
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
+        return Task.CompletedTask;
+    }
 
     /// <summary>The one place that turns a mode string into an applied theme. MainWindow used to
     /// do it as well, from its own copy of the switch; two owners meant a change could land twice

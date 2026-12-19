@@ -673,6 +673,7 @@ namespace Procure.Utilities
                     if (cols.Length > 0)
                     {
                         row.UnitPrice = ParsePrice(cols[0]);
+                        row.UnitPriceCurrency = SmartPriceParser.ParseWithDetectedCurrency(cols[0]).Currency;
                         row.HasUnitPrice = true;
                     }
                     if (cols.Length > 1)
@@ -745,6 +746,8 @@ namespace Procure.Utilities
     public sealed class RfqPricingPasteRow
     {
         public decimal? UnitPrice { get; set; }
+        /// <summary>A currency written in the price cell ("1240 USD"); null when none was.</summary>
+        public string? UnitPriceCurrency { get; set; }
         public decimal? Discount { get; set; }
         public decimal? LastPrice { get; set; }
         public string? LastPriceCurrency { get; set; }

@@ -42,6 +42,13 @@ internal static class PcrDiscountSelfCheck
             HistoricalPriceWithoutACurrencyIsAed();
             LongTermsWrapInsteadOfOverflowing();
             LongItemNamesShowInFull();
+            LinesInTheirOwnCurrency();
+            ChargesInTheirOwnCurrency();
+            LocalLineUsesQuoteRate();
+            PrintedFiguresAddUp();
+            LinesInTheirOwnCurrencySheet();
+            ChargesInTheirOwnCurrencySheet();
+            PrintedFiguresAddUpSheet();
             Debug.WriteLine("PCR DISCOUNT SELF-CHECKS PASSED");
             CrashLog.Write("PCR DISCOUNT SELF-CHECKS PASSED");
         }
@@ -379,6 +386,259 @@ internal static class PcrDiscountSelfCheck
         Assert(usd.Contains("(USD) Tj"), "a historical price with its own currency prints that currency");
     }
 
+    /// <summary>A quote whose lines differ in currency and VAT: each line prints in its own currency, the
+    /// totals in the quote's, and the VAT row says "Mixed". Gulf (AED, 5%, 1 USD = 3.6725 AED): A 10 x 850,
+    /// B 2 x USD 1,240 reverse charge, C 1 x 300 zero-rated: base 17,907.80, VAT 425.00, total 18,332.80.</summary>
+    private static void LinesInTheirOwnCurrency()
+    {
+        var pr = NewPr(("A", 10m), ("B", 2m), ("C", 1m));
+        var gulf = Rfq(pr, "Gulf", "AED", Line(pr.Items[0], 850m, null), Line(pr.Items[1], 1240m, null), Line(pr.Items[2], 300m, null));
+        gulf.Rates = "USD=3.6725";
+        gulf.Items[1].Currency = "USD"; gulf.Items[1].VatType = "RC";
+        gulf.Items[2].VatType = "V0";
+        var rival = Rfq(pr, "Rival", "AED", Line(pr.Items[0], 880m, null), Line(pr.Items[1], 4700m, null), Line(pr.Items[2], 250m, null));
+        var rfqs = new List<RequestForQuotation> { gulf, rival };
+        Assert(gulf.DisplayTotalAmount == 18332.80m, $"the sample quote totals 18,332.80; got {gulf.DisplayTotalAmount}");
+
+        var pdf = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), rfqs, "x"));
+        Assert(pdf.Contains("(USD) Tj") && pdf.Contains("(1,240.00) Tj"), "the PDF prints the USD line as USD 1,240.00");
+        Assert(!pdf.Contains("(Mixed) Tj") && pdf.Contains("(5%) Tj") && pdf.Contains("(425.00) Tj"), "the PDF's VAT row reads 5% with the VAT charged");
+        Assert(pdf.Contains("(Reverse Charge VAT) Tj") && pdf.Contains("(\\(455.39\\)) Tj"), "and the reverse charge (USD 124 at 3.6725 = AED 455.39) on a row of its own");
+        Assert(pdf.Contains("(17,907.80) Tj") && pdf.Contains("(18,332.80) Tj"), "and the totals are in AED at the quote's rate");
+
+        // Past six suppliers the currency moves to the column heading; a line in another currency still says so.
+        var many = new List<RequestForQuotation> { gulf };
+        for (var i = 0; i < 6; i++) many.Add(Rfq(pr, "Rival " + i, "AED", Line(pr.Items[0], 880m, null), Line(pr.Items[1], 4700m, null), Line(pr.Items[2], 250m, null)));
+        var wide = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), many, "x"));
+        Assert(wide.Contains("(USD) Tj"), "with the currency in the heading, the USD line still prints USD");
+
+    }
+
+    private static void LinesInTheirOwnCurrencySheet()
+    {
+        var pr = NewPr(("A", 10m), ("B", 2m), ("C", 1m));
+        var gulf = Rfq(pr, "Gulf", "AED", Line(pr.Items[0], 850m, null), Line(pr.Items[1], 1240m, null), Line(pr.Items[2], 300m, null));
+        gulf.Rates = "USD=3.6725";
+        gulf.Items[1].Currency = "USD"; gulf.Items[1].VatType = "RC";
+        gulf.Items[2].VatType = "V0";
+        var rival = Rfq(pr, "Rival", "AED", Line(pr.Items[0], 880m, null), Line(pr.Items[1], 4700m, null), Line(pr.Items[2], 250m, null));
+        var sheet = ReadSheetXml(PcrExcelExporter.GenerateExcel(pr, Pcr(pr), new List<RequestForQuotation> { gulf, rival }, "x"));
+        Assert(sheet.Contains("USD 1,240.00"), "the spreadsheet's USD line carries its currency");
+        Assert(!sheet.Contains(">Mixed<") && sheet.Contains(">5%<") && sheet.Contains("<v>425"), "the spreadsheet's VAT row reads 5% with 425");
+        Assert(sheet.Contains(">Reverse Charge VAT<") && sheet.Contains("<v>455.39"), "and the reverse charge has its own row");
+        Assert(sheet.Contains("<v>18332.8"), "and the total is 18,332.80");
+        AssertWellFormed(sheet);
+    }
+
+    /// <summary>The design's worked example. Gulf Valves (AED, 5%, 1 USD = 3.6725 AED): valve 10 x 850, gasket
+    /// 20 x 45, actuator 2 x USD 1,240 RC, certificate 1 x 300 at 0%; discount AED 400; freight USD 200 RC;
+    /// other charges 150 at 0%. Base 18,807.80, after discount 18,407.80, taxable 19,292.30, VAT 450.00,
+    /// RC (492.12), total 19,742.30, paid as AED 9,900.00 + USD 2,680.00. Plain Co beside it: AED, 5%, nothing
+    /// of its own: 19,050.00 + 952.50 = 20,002.50.</summary>
+    private static (PurchaseRequisition Pr, RequestForQuotation Gulf, RequestForQuotation Plain) WorkedExample(string usdRate = "3.6725")
+    {
+        var pr = NewPr(("Valve", 10m), ("Gasket", 20m), ("Actuator", 2m), ("Certificate", 1m));
+        var gulf = Rfq(pr, "Gulf Valves", "AED", Line(pr.Items[0], 850m, null), Line(pr.Items[1], 45m, null), Line(pr.Items[2], 1240m, null), Line(pr.Items[3], 300m, null));
+        gulf.Rates = "USD=" + usdRate;
+        gulf.Items[2].Currency = "USD"; gulf.Items[2].VatType = "RC";
+        gulf.Items[3].VatType = "V0";
+        gulf.Discount = 400m;
+        gulf.Freight = 200m; gulf.FreightCurrency = "USD"; gulf.FreightVatType = "RC";
+        gulf.OtherCharges = 150m; gulf.OtherChargesVatType = "V0";
+        var plain = Rfq(pr, "Plain Co", "AED", Line(pr.Items[0], 900m, null), Line(pr.Items[1], 40m, null), Line(pr.Items[2], 4500m, null), Line(pr.Items[3], 250m, null));
+        return (pr, gulf, plain);
+    }
+
+    /// <summary>Lines and charges in their own currency and VAT print as they were typed, with what they are in
+    /// the quote's currency under them; the VAT row is the VAT charged, and the reverse charge, the rate and
+    /// the currencies paid in each get a row - only when a quote on the sheet needs it.</summary>
+    private static void ChargesInTheirOwnCurrency()
+    {
+        var (pr, gulf, plain) = WorkedExample();
+        Assert(gulf.DisplayTotalAmount == 19742.30m && plain.DisplayTotalAmount == 20002.50m,
+            $"the example totals 19,742.30 and 20,002.50; got {gulf.DisplayTotalAmount} / {plain.DisplayTotalAmount}");
+        var pdf = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), new List<RequestForQuotation> { gulf, plain }, "x"));
+        Assert(pdf.Contains("(USD) Tj") && pdf.Contains("(1,240.00) Tj") && pdf.Contains("(VAT RC) Tj") && pdf.Contains("(~ AED) Tj") && pdf.Contains("(4,553.90) Tj"),
+            "the actuator prints USD 1,240.00, then ~ AED 4,553.90 at the quote's rate, then VAT RC");
+        Assert(pdf.Contains("(VAT 0%) Tj"), "the zero-rated certificate and other charges say VAT 0%");
+        // The "~ AED" figure under the price, the VAT on the line under that, both at the cell's left edge.
+        var tag = TextAt(pdf, "VAT RC");
+        var conv = TextAt(pdf, "~ AED", pdf.LastIndexOf("(~ AED) Tj", pdf.IndexOf("(VAT RC) Tj", StringComparison.Ordinal), StringComparison.Ordinal));
+        Assert(Math.Abs(tag.X - conv.X) < 0.01 && Math.Abs(conv.Y - tag.Y - 8.5) < 0.01,
+            $"the VAT sits on its own line below ~ AED; got VAT at {tag.X},{tag.Y} and ~ AED at {conv.X},{conv.Y}");
+        Assert(pdf.Contains("(200.00) Tj") && pdf.Contains("(734.50) Tj") && pdf.Contains("(150.00) Tj") && pdf.Contains("(400.00) Tj"),
+            "freight USD 200.00 ~ AED 734.50; other charges 150.00; discount 400.00");
+        Assert(pdf.Contains("(18,407.80) Tj") && pdf.Contains("(19,292.30) Tj"), "after discount 18,407.80; taxable 19,292.30");
+        Assert(!pdf.Contains("(Mixed) Tj") && pdf.Contains("(5%) Tj") && pdf.Contains("(450.00) Tj"), "the VAT row is 5% and the VAT charged, 450.00");
+        Assert(pdf.Contains("(Reverse Charge VAT) Tj") && pdf.Contains("(\\(492.12\\)) Tj"), "the reverse charge row, in brackets: (492.12)");
+        Assert(pdf.Contains("(Exchange Rate) Tj") && pdf.Contains("(1 USD = 3.6725 AED) Tj"), "the rate the quote used");
+        Assert(pdf.Contains("(Payable in) Tj") && pdf.Contains("(AED 9,900.00 + USD 2,680.00) Tj"), "and what it is paid in");
+        Assert(pdf.Contains("(19,742.30) Tj") && pdf.Contains("(952.50) Tj") && pdf.Contains("(20,002.50) Tj"), "both totals, and the plain vendor's VAT as ever");
+        Assert(!pdf.Contains("~ AED 19") && !pdf.Contains("\u2248"), "totals stay in the quote's currency with nothing in front");
+
+        // A sheet where no quote needs them has none of the new rows.
+        var plainOnly = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), new List<RequestForQuotation> { plain }, "x"));
+        Assert(!plainOnly.Contains("Reverse Charge VAT") && !plainOnly.Contains("Exchange Rate") && !plainOnly.Contains("Payable in") && !plainOnly.Contains("(~ AED) Tj"),
+            "a plain quote's sheet has no rate, reverse-charge or payable rows and no notes");
+
+        // A wholly reverse-charge quote beside the mixed one: "RC -" in the VAT row, its amount in the RC row.
+        var (prR, rfqsR) = Charged("AED", vat: "RC");
+        var mixed = WorkedExample().Gulf;
+        foreach (var line in mixed.Items) line.PrItemId = null;
+        var withRc = Latin1(PcrPdfExporter.GeneratePdf(prR, Pcr(prR), new List<RequestForQuotation> { rfqsR[0], mixed }, "x"));
+        Assert(withRc.Contains("(Reverse Charge VAT) Tj") && withRc.Contains("(\\(59.00\\)) Tj"), "the wholly-RC quote's (59.00) moves to the RC row");
+
+        // A charge in a currency the quote has no rate for prints as typed, and says nothing it cannot work out.
+        gulf.OtherChargesCurrency = "EUR";
+        var noRate = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), new List<RequestForQuotation> { gulf }, "x"));
+        Assert(noRate.Contains("(EUR) Tj") && noRate.Contains("(150.00) Tj"), "a EUR charge with no rate still prints EUR 150.00");
+    }
+
+    /// <summary>"Show local equivalent" on: a line in another currency converts at the quote's own saved rate,
+    /// never Settings' - else the sheet disagrees with its own totals. A quote-currency figure uses the quote's
+    /// rate for the local currency whenever it has one.</summary>
+    private static void LocalLineUsesQuoteRate()
+    {
+        var (pr, gulf, _) = WorkedExample("3.70");
+        var conv = new PcrCurrencyConversionOptions(true, "AED", new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase) { ["USD"] = 3.6725m });
+        var pdf = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), new List<RequestForQuotation> { gulf }, "x", null, null, conv));
+        Assert(pdf.Contains("(4,588.00) Tj") && !pdf.Contains("(4,553.90) Tj"), "the actuator converts at the quote's 3.70 (4,588.00), not Settings' 3.6725");
+        Assert(pdf.Contains("(740.00) Tj") && pdf.Contains("(1 USD = 3.7 AED) Tj"), "and so does the freight (740.00), at the printed rate");
+
+        // EUR quote with an AED line, 1 AED = 0.25 EUR: total EUR 1,081.50 is AED 4,326.00 at the quote's rate.
+        var (pe, re) = Charged("EUR");
+        re[0].Items[1].Currency = "AED";
+        re[0].Rates = "AED=0.25";
+        Assert(re[0].DisplayTotalAmount == 1081.50m, $"the EUR quote totals 1,081.50; got {re[0].DisplayTotalAmount}");
+        var eur = Latin1(PcrPdfExporter.GeneratePdf(pe, Pcr(pe), re, "x", null, null, AedAt(4.2m)));
+        Assert(eur.Contains("(4,326.00) Tj") && !eur.Contains("(4,542.30) Tj"), "its total converts at the quote's own rate, not Settings' 4.2");
+        Assert(eur.Contains("(~ EUR) Tj") && eur.Contains("(12.50) Tj"), "the AED line says what it is in EUR (12.50), and is not converted twice");
+    }
+
+    /// <summary>The worked example's sheet read back: the printed lines at the printed rate make the printed
+    /// Total Excl. VAT, and every row below follows from the ones above it.</summary>
+    private static void PrintedFiguresAddUp()
+    {
+        var (pr, gulf, _) = WorkedExample();
+        var pdf = Latin1(PcrPdfExporter.GeneratePdf(pr, Pcr(pr), new List<RequestForQuotation> { gulf }, "x"));
+        var tokens = System.Text.RegularExpressions.Regex.Matches(pdf, @"\(((?:[^()\\]|\\.)*)\) Tj")
+            .Select(m => m.Groups[1].Value.Replace("\\(", "(").Replace("\\)", ")")).ToList();
+        static decimal? Money(string t) => System.Text.RegularExpressions.Regex.IsMatch(t, @"^\(?[\d,]+\.\d\d\)?$")
+            ? decimal.Parse(t.Trim('(', ')'), NumberStyles.Number, CultureInfo.InvariantCulture) : null;
+        var rateText = tokens.Single(t => t.StartsWith("1 USD = ", StringComparison.Ordinal));
+        var rate = decimal.Parse(rateText["1 USD = ".Length..].Replace(" AED", ""), CultureInfo.InvariantCulture);
+
+        var labels = new[] { "Total Price Excl. VAT", "Discount", "Total Price Excl. VAT After Discount", "Freight/Shipping Charges",
+            "Other Charges", "Taxable Amount", "VAT", "Reverse Charge VAT", "Total Price Incl. VAT", "Payable in", "Exchange Rate", "Payment Terms" };
+        var start = tokens.IndexOf(labels[0]);
+        Assert(start > 0, "the summary rows print");
+        var at = labels.Select(l => tokens.IndexOf(l, start)).ToArray();
+        Assert(at.All(i => i >= start) && at.Zip(at.Skip(1)).All(p => p.First < p.Second), "every summary row prints, in order: " + string.Join(",", at));
+        // A row's figure in the quote's currency: the "~ AED" one when the row prints its own currency first.
+        decimal Row(string label)
+        {
+            var k = Array.IndexOf(labels, label);
+            var cells = tokens.GetRange(at[k] + 1, at[k + 1] - at[k] - 1);
+            var approx = cells.IndexOf("~ AED");
+            return cells.Skip(approx + 1).Select(Money).First(m => m.HasValue)!.Value;
+        }
+
+        decimal lines = 0m, qty = 0m;
+        for (var i = 0; i < pr.Items.Count; i++)
+        {
+            var name = tokens.IndexOf(pr.Items[i].ItemName);
+            var end = i + 1 < pr.Items.Count ? tokens.IndexOf(pr.Items[i + 1].ItemName) : start;
+            var cells = tokens.GetRange(name + 1, end - name - 1);
+            var price = cells.Select(Money).First(m => m.HasValue)!.Value;
+            var inUsd = cells.IndexOf("USD") is var u && u >= 0 && u < cells.FindIndex(c => Money(c) == price);
+            lines += pr.Items[i].Quantity * price * (inUsd ? rate : 1m);
+            qty += pr.Items[i].Quantity;
+        }
+        var excl = Row("Total Price Excl. VAT");
+        Assert(Math.Abs(lines - excl) <= 0.005m * qty, $"the printed lines at the printed rate make Total Excl. VAT; {lines} vs {excl}");
+        Assert(excl - Row("Discount") == Row("Total Price Excl. VAT After Discount"), "less the discount is the After Discount row");
+        Assert(Row("Total Price Excl. VAT After Discount") + Row("Freight/Shipping Charges") + Row("Other Charges") == Row("Taxable Amount"),
+            $"plus freight (~ AED) and other charges is the Taxable row; {Row("Freight/Shipping Charges")} + {Row("Other Charges")} -> {Row("Taxable Amount")}");
+        Assert(Row("Taxable Amount") + Row("VAT") == Row("Total Price Incl. VAT"), "plus VAT is the total");
+    }
+
+    /// <summary>The spreadsheet's side of <see cref="ChargesInTheirOwnCurrency"/>: the same notes as the cell's
+    /// second line, and the same three rows.</summary>
+    private static void ChargesInTheirOwnCurrencySheet()
+    {
+        var (pr, gulf, plain) = WorkedExample();
+        var sheet = ReadSheetXml(PcrExcelExporter.GenerateExcel(pr, Pcr(pr), new List<RequestForQuotation> { gulf, plain }, "x"));
+        Assert(sheet.Contains("USD 1,240.00\n~ AED 4,553.90\nVAT RC"), "the actuator: USD 1,240.00, then ~ AED 4,553.90, then VAT RC");
+        Assert(sheet.Contains("AED 300.00\nVAT 0%"), "the certificate says VAT 0%");
+        Assert(sheet.Contains("USD 200.00\n~ AED 734.50\nVAT RC") && sheet.Contains("AED 150.00\nVAT 0%"), "freight and other charges print in their own currency and VAT");
+        // A three-line cell's row is one line taller than a two-line one.
+        double Ht(string text) => double.Parse(System.Text.RegularExpressions.Regex.Match(sheet,
+            $@"<row r=""\d+"" ht=""([\d.]+)""[^>]*>(?:(?!</row>).)*{System.Text.RegularExpressions.Regex.Escape(text)}",
+            System.Text.RegularExpressions.RegexOptions.Singleline).Groups[1].Value, CultureInfo.InvariantCulture);
+        Assert(Ht("Actuator") - Ht("Certificate") == 16 && Ht("Freight/Shipping Charges") - Ht("Other Charges") == 16,
+            $"rows grow by a line for the VAT line; got {Ht("Actuator")} vs {Ht("Certificate")}, {Ht("Freight/Shipping Charges")} vs {Ht("Other Charges")}");
+        Assert(sheet.Contains("<v>18407.8") && sheet.Contains("<v>19292.3") && sheet.Contains("<v>450") && sheet.Contains("<v>19742.3"),
+            "after discount, taxable, VAT and total are numbers in AED");
+        Assert(!sheet.Contains(">Mixed<") && sheet.Contains(">Reverse Charge VAT<") && sheet.Contains("<v>492.115"), "the reverse charge has its own row");
+        Assert(sheet.Contains(">Exchange Rate<") && sheet.Contains("1 USD = 3.6725 AED"), "the rate row");
+        Assert(sheet.Contains(">Payable in<") && sheet.Contains("AED 9,900.00 + USD 2,680.00"), "the payable row");
+        Assert(sheet.Contains("<v>20002.5") && sheet.Contains("<v>952.5"), "the plain vendor's VAT and total as ever");
+        foreach (var label in new[] { "Reverse Charge VAT", "Payable in", "Exchange Rate" })
+        {
+            var row = System.Text.RegularExpressions.Regex.Match(sheet, $@"<row [^>]*>(?:(?!</row>).)*>{label}<(?:(?!</row>).)*</row>",
+                System.Text.RegularExpressions.RegexOptions.Singleline).Value;
+            Assert(System.Text.RegularExpressions.Regex.Matches(row, @"<t[^>]*>-</t>").Count == 1, $"the plain vendor shows - in the {label} row");
+        }
+        AssertWellFormed(sheet);
+
+        var plainOnly = ReadSheetXml(PcrExcelExporter.GenerateExcel(pr, Pcr(pr), new List<RequestForQuotation> { plain }, "x"));
+        Assert(!plainOnly.Contains("Reverse Charge VAT") && !plainOnly.Contains("Exchange Rate") && !plainOnly.Contains("Payable in") && !plainOnly.Contains("~ "),
+            "a plain quote's sheet has none of it");
+
+        var (pr2, gulf2, _) = WorkedExample("3.70");
+        var conv = new PcrCurrencyConversionOptions(true, "AED", new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase) { ["USD"] = 3.6725m });
+        var local = ReadSheetXml(PcrExcelExporter.GenerateExcel(pr2, Pcr(pr2), new List<RequestForQuotation> { gulf2 }, "x", null, conv));
+        Assert(local.Contains("~ AED 4,588.00") && !local.Contains("~ AED 4,553.90"), "with local on, the actuator converts at the quote's 3.70");
+        AssertWellFormed(local);
+    }
+
+    /// <summary><see cref="PrintedFiguresAddUp"/> on the spreadsheet's values.</summary>
+    private static void PrintedFiguresAddUpSheet()
+    {
+        var (pr, gulf, _) = WorkedExample();
+        var sheet = ReadSheetXml(PcrExcelExporter.GenerateExcel(pr, Pcr(pr), new List<RequestForQuotation> { gulf }, "x"));
+        var rows = System.Text.RegularExpressions.Regex.Matches(sheet, @"<row r=""(\d+)""[^>]*>(.*?)</row>", System.Text.RegularExpressions.RegexOptions.Singleline)
+            .Select(m => m.Groups[2].Value).ToList();
+        string Label(string row) => System.Text.RegularExpressions.Regex.Match(row, @"<c r=""B\d+""[^>]*><is><t[^>]*>([^<]*)</t>").Groups[1].Value;
+        string Cell(string row, string style) => System.Text.RegularExpressions.Regex.Match(row,
+            $@"<c r=""[A-Z]+\d+"" s=""{style}""(?: t=""inlineStr"")?>(?:<v>([^<]*)</v>|<is><t[^>]*>([^<]*)</t>)").Groups is var g && g[1].Success ? g[1].Value : g[2].Value;
+        static decimal Figure(string cell)
+        {
+            if (decimal.TryParse(cell, NumberStyles.Number, CultureInfo.InvariantCulture, out var n)) return n;
+            var at = cell.IndexOf("~ AED ", StringComparison.Ordinal);
+            var m = System.Text.RegularExpressions.Regex.Match(at >= 0 ? cell[(at + 6)..] : cell, @"[\d,]+\.\d\d");
+            return decimal.Parse(m.Value, NumberStyles.Number, CultureInfo.InvariantCulture);
+        }
+        string Row(string label) => rows.Single(r => Label(r) == label);
+        var rateCell = Cell(Row("Exchange Rate"), "10");
+        var rate = decimal.Parse(rateCell["1 USD = ".Length..].Replace(" AED", ""), CultureInfo.InvariantCulture);
+
+        decimal lines = 0m, qty = 0m;
+        foreach (var item in pr.Items)
+        {
+            var price = Cell(Row(item.ItemName), "7");
+            var usd = price.StartsWith("USD ", StringComparison.Ordinal);
+            var amount = usd ? decimal.Parse(System.Text.RegularExpressions.Regex.Match(price, @"[\d,]+\.\d\d").Value, NumberStyles.Number, CultureInfo.InvariantCulture) : Figure(price);
+            lines += item.Quantity * amount * (usd ? rate : 1m);
+            qty += item.Quantity;
+        }
+        decimal Sum(string label) => Figure(Cell(Row(label), "9"));
+        Assert(Math.Abs(lines - Sum("Total Price Excl. VAT")) <= 0.005m * qty, $"the sheet's lines at its rate make Total Excl. VAT; {lines} vs {Sum("Total Price Excl. VAT")}");
+        Assert(Sum("Total Price Excl. VAT") - Sum("Discount") == Sum("Total Price Excl. VAT After Discount"), "less the discount is After Discount");
+        Assert(Sum("Total Price Excl. VAT After Discount") + Sum("Freight/Shipping Charges") + Sum("Other Charges") == Sum("Taxable Amount"), "plus the charges is Taxable");
+        Assert(Sum("Taxable Amount") + Sum("VAT") == Sum("Total Price Incl. VAT"), "plus VAT is the total");
+    }
+
     private static (PurchaseRequisition, List<RequestForQuotation>) Mixed()
     {
         var pr = NewPr(("A", 10m), ("B", 4m));
@@ -513,6 +773,17 @@ internal static class PcrDiscountSelfCheck
     }
 
     private static string Latin1(byte[] bytes) => Encoding.Latin1.GetString(bytes);
+
+    /// <summary>Where the PDF draws <paramref name="text"/> (the first time after <paramref name="from"/>).</summary>
+    private static (double X, double Y) TextAt(string pdf, string text, int from = 0)
+    {
+        var at = pdf.IndexOf($"({text}) Tj", Math.Max(0, from), StringComparison.Ordinal);
+        if (at < 0) return (double.NaN, double.NaN);
+        var td = pdf.LastIndexOf(" Td", at, StringComparison.Ordinal);
+        var start = pdf.LastIndexOf('\n', td) + 1;
+        var xy = pdf[start..td].Trim().Split(' ');
+        return (double.Parse(xy[0], CultureInfo.InvariantCulture), double.Parse(xy[1], CultureInfo.InvariantCulture));
+    }
 
     private static int Count(string haystack, string needle)
     {

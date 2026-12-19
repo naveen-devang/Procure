@@ -44,6 +44,14 @@ namespace Procure.Models
         [ObservableProperty]
         public partial int SortOrder { get; set; }
 
+        /// <summary>This line's own currency and VAT ("5%", "RC", "V0"); null means "the quote's". An
+        /// all-default quote has none, so it saves and totals exactly as before (see QuoteMath).</summary>
+        [ObservableProperty]
+        public partial string? Currency { get; set; }
+
+        [ObservableProperty]
+        public partial string? VatType { get; set; }
+
         public decimal LineTotal => (UnitPrice.HasValue && UnitPrice.Value > 0)
             ? Quantity * Math.Max(0m, UnitPrice.Value - (Discount ?? 0m))
             : 0m;

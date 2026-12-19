@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Procure.Models;
+using Procure.Utilities;
 
 namespace Procure.Services.Export
 {
@@ -161,6 +162,16 @@ namespace Procure.Services.Export
         private static string CurrencyOf(RequestForQuotation rf) =>
             string.IsNullOrWhiteSpace(rf.Currency) ? "AED" : rf.Currency.Trim();
 
+        /// <summary>The currency a quote line is priced in: its own, else its quote's (see QuoteMath).</summary>
+        internal static string LineCurrencyOf(RfqItem line, RequestForQuotation rf) =>
+            string.IsNullOrWhiteSpace(line.Currency) ? CurrencyOf(rf) : QuoteMath.Cur(line.Currency);
+
+        /// <summary>What the VAT row prints for a quote: its type; lines in several VAT types print the VAT
+        /// charged as "5%" (the reverse charge has its own row), or what they all are when none is charged.</summary>
+        internal static string VatLabelOf(RequestForQuotation rf) =>
+            !rf.Totals.HasMixedVat ? (rf.VatType ?? string.Empty).Trim()
+            : rf.EffectiveVatAmount > 0m ? "5%" : rf.ReverseChargeVatAmount > 0m ? "RC" : "0%";
+
         /// <summary>A historical (last) price with no currency saved is AED - what the Edit PR box, the board
         /// and the Excel export all say. It used to take the first selected quote's currency here, so the
         /// same line printed as AED in Excel and as that quote's currency in the PDF.</summary>
@@ -188,6 +199,20 @@ namespace Procure.Services.Export
                 width = Math.Max(width, MoneyWidth($"~ {conversion.LocalCurrency}", localAmount, font, size));
             return width;
         }
+
+        /// <summary>How wide a money cell's note lines are (see <see cref="PcrNotes.For"/>): the VAT line and the
+        /// "~ CUR" line, each on its own.</summary>
+        private static double NoteWidth(PcrCellNote? note, string font, double size)
+        {
+            if (note is not { } n) return 0;
+            var tag = n.Tag is null ? 0 : MeasureTextWidth(n.Tag, font, size) + MoneyCellPad;
+            return Math.Max(tag, n.Label is null ? 0 : MoneyWidth(n.Label, n.Amount, font, size));
+        }
+
+        /// <summary>A money cell's width need: the figure in the currency it prints, and the note under it.</summary>
+        private static double MoneyNeed(RequestForQuotation? rf, string printedCurrency, string sourceCurrency, string? ownVat, decimal amount,
+            PcrCurrencyConversionOptions conversion, string font, double size) =>
+            Math.Max(MoneyWidth(printedCurrency, amount, font, size), NoteWidth(PcrNotes.For(rf, sourceCurrency, ownVat, amount, conversion), font, size));
 
         /// <summary>Which RfqItem backs each (item, vendor) cell. Saved link wins, unlinked lines are
         /// handed out one-to-one. Picking the first name match per PR line printed one vendor's single
@@ -265,24 +290,36 @@ namespace Procure.Services.Export
                     }
                     qtyNeed = Math.Max(qtyNeed, CellPad + MeasureTextWidth(ri.FormattedQuantity, "F1", 7));
                     var net = Math.Max(0m, ri.QuotedUnitPrice.Value - (ri.Discount ?? 0m));
-                    priceNeed = Math.Max(priceNeed, MoneyWidthWithConversion(conversion, cur, net, "F1", 7.5, currencyInHeader));
+                    // A line in another currency than its quote prints that currency even when the
+                    // heading carries the quote's.
+                    var lineCur = LineCurrencyOf(ri, rf);
+                    var lineInHeader = currencyInHeader && string.Equals(lineCur, cur, StringComparison.OrdinalIgnoreCase);
+                    priceNeed = Math.Max(priceNeed, MoneyNeed(rf, lineInHeader ? string.Empty : lineCur, lineCur, ri.VatType, net, conversion, "F1", 7.5));
                     // The struck list price prints above it and is the wider of the two.
                     if (ri.HasLineDiscount)
-                        priceNeed = Math.Max(priceNeed, MoneyWidth(currencyInHeader ? string.Empty : cur, ri.QuotedUnitPrice.Value, "F1", 7.5));
+                        priceNeed = Math.Max(priceNeed, MoneyWidth(lineInHeader ? string.Empty : lineCur, ri.QuotedUnitPrice.Value, "F1", 7.5));
                 }
 
                 // The summary rows draw across the vendor's whole pair, so they constrain the pair
                 // rather than either half.
                 var baseAmt = rf.BaseAmount > 0 ? rf.BaseAmount : (rf.QuoteAmount ?? 0m);
                 double pairNeed = 0, textNeed = 0;
-                foreach (var amt in new[] { baseAmt, rf.Discount ?? 0m, baseAmt - (rf.Discount ?? 0m),
-                                            rf.Freight ?? 0m, rf.OtherCharges ?? 0m, rf.NetTaxableAmount,
-                                            rf.EffectiveVatAmount, rf.ReverseChargeVatAmount, rf.TotalLandedCost })
+                foreach (var amt in new[] { baseAmt, baseAmt - PcrNotes.InQuote(rf, rf.Discount, rf.DiscountCurrency),
+                                            rf.NetTaxableAmount, rf.EffectiveVatAmount, rf.ReverseChargeVatAmount, rf.TotalLandedCost })
                 {
-                    pairNeed = Math.Max(pairNeed, MoneyWidthWithConversion(conversion, cur, amt, "F2", 7.5, currencyInHeader));
+                    pairNeed = Math.Max(pairNeed, MoneyNeed(rf, currencyInHeader ? string.Empty : cur, cur, null, amt, conversion, "F2", 7.5));
+                }
+                // Discount, freight and other charges print in their own currency, with what they are in the quote's.
+                foreach (var (amt, chargeCur, chargeVat) in new[] { (rf.Discount ?? 0m, rf.DiscountCurrency, rf.DiscountVatType),
+                    (rf.Freight ?? 0m, rf.FreightCurrency, rf.FreightVatType), (rf.OtherCharges ?? 0m, rf.OtherChargesCurrency, rf.OtherChargesVatType) })
+                {
+                    var c = string.IsNullOrWhiteSpace(chargeCur) ? cur : QuoteMath.Cur(chargeCur);
+                    var printed = currencyInHeader && string.Equals(c, cur, StringComparison.OrdinalIgnoreCase) ? string.Empty : c;
+                    pairNeed = Math.Max(pairNeed, MoneyNeed(rf, printed, c, chargeVat, amt, conversion, "F2", 7.5));
                 }
                 foreach (var text in new[] {
-                    string.IsNullOrWhiteSpace(rf.VatType) ? "-" : rf.VatType,
+                    string.IsNullOrWhiteSpace(rf.VatType) ? "-" : VatLabelOf(rf),
+                    PcrNotes.RatesText(rf) ?? "-", PcrNotes.PayText(rf) ?? "-",
                     string.IsNullOrWhiteSpace(rf.PaymentTerms) ? "-" : rf.PaymentTerms,
                     string.IsNullOrWhiteSpace(rf.Incoterms) ? "-" : rf.Incoterms,
                     string.IsNullOrWhiteSpace(rf.DeliveryLeadTime) ? "-" : rf.DeliveryLeadTime,
@@ -885,15 +922,15 @@ namespace Procure.Services.Export
             void DrawMoneyCell(double cellX, double cellWidth, double textY, string currency, decimal? amount,
                 bool isBold = false, double fontSize = 7.5, bool showZeroAsDash = false,
                 bool rowTwoLines = false, double rowTop = 0, double rowHeight = 0, string? sourceCurrency = null,
-                decimal? listAmount = null, bool parens = false)
+                decimal? listAmount = null, bool parens = false, RequestForQuotation? quote = null, string? ownVat = null)
             {
                 var conversionCurrency = sourceCurrency ?? currency;
                 var shown = amount.HasValue && (!showZeroAsDash || amount.Value > 0);
-                var localAmount = 0m;
-                var hasLocal = rowTwoLines && shown && conversion.TryConvert(conversionCurrency, amount!.Value, out localAmount);
+                // Its own VAT, what it is in its quote's currency, or its local equivalent (see PcrNotes.For).
+                var note = rowTwoLines && shown ? PcrNotes.For(quote, conversionCurrency, ownVat, amount!.Value, conversion) : null;
                 var hasList = shown && listAmount.HasValue && listAmount.Value > amount!.Value;
 
-                var lineCount = 1 + (hasLocal ? 1 : 0) + (hasList ? 1 : 0);
+                var lineCount = 1 + (note?.Lines ?? 0) + (hasList ? 1 : 0);
                 if (lineCount == 1)
                 {
                     DrawMoneyLine(cellX, cellWidth, textY, currency, amount, isBold, fontSize, showZeroAsDash, parens: parens);
@@ -908,8 +945,17 @@ namespace Procure.Services.Export
                     y -= lineHeight;
                 }
                 DrawMoneyLine(cellX, cellWidth, y, currency, amount, isBold, fontSize, showZeroAsDash, parens: parens);
-                if (hasLocal)
-                    DrawMoneyLine(cellX, cellWidth, y - lineHeight, $"~ {conversion.LocalCurrency}", localAmount, isBold, fontSize, false, parens: parens);
+                if (note is { } n)
+                {
+                    // The "~ CUR" figure under the price, then its VAT on the line under that.
+                    if (n.Label is not null)
+                    {
+                        y -= lineHeight;
+                        DrawMoneyLine(cellX, cellWidth, y, n.Label, n.Amount, isBold, fontSize, false, parens: parens);
+                    }
+                    if (n.Tag is not null)
+                        DrawText(n.Tag, cellX + 3, y - lineHeight, font: isBold ? "F2" : "F1", fontSize: fontSize, align: "left");
+                }
             }
 
             void CloseCurrentPageTable()
@@ -1131,15 +1177,24 @@ namespace Procure.Services.Export
             var itemDescLines = prItems
                 .Select(item => WrapItemName(item.ItemName))
                 .ToList();
-            bool ItemRowNeedsConversion(int itemPos)
+            // How many note lines the row's tallest cell adds: 0, 1 or 2 (its VAT, then "~ CUR").
+            int ItemRowNoteLines(int itemPos)
             {
+                var lines = 0;
                 var item = prItems[itemPos];
                 var currencies = new List<string?>();
                 for (int i = 0; i < supplierCount; i++)
                 {
                     var rfq = selectedRfqs[i];
                     var rfqItem = matchedRfqItems[itemPos, i];
-                    if (rfqItem?.QuotedUnitPrice is > 0 || (rfq.BaseAmount > 0 && prItems.Count == 1))
+                    if (rfqItem?.QuotedUnitPrice is > 0)
+                    {
+                        // Its own currency or VAT, or its local equivalent: see PcrNotes.For.
+                        var net = Math.Max(0m, rfqItem.QuotedUnitPrice.Value - (rfqItem.Discount ?? 0m));
+                        if (net > 0m && PcrNotes.For(rfq, LineCurrencyOf(rfqItem, rfq), rfqItem.VatType, net, conversion) is { } note)
+                            lines = Math.Max(lines, note.Lines);
+                    }
+                    else if (rfq.BaseAmount > 0 && prItems.Count == 1)
                         currencies.Add(CurrencyOf(rfq));
                     if (rfqItem?.LastPrice is > 0)
                         currencies.Add(string.IsNullOrWhiteSpace(rfqItem.LastPriceCurrency) ? HistoricalFallbackCurrency : rfqItem.LastPriceCurrency);
@@ -1148,11 +1203,11 @@ namespace Procure.Services.Export
                 if (item.EstimatedUnitPrice is > 0)
                     currencies.Add(string.IsNullOrWhiteSpace(item.EstimatedCurrency) ? HistoricalFallbackCurrency : item.EstimatedCurrency);
 
-                return PcrCurrencyConversion.RowNeedsTwoLines(conversion, currencies);
+                return Math.Max(lines, PcrCurrencyConversion.RowNeedsTwoLines(conversion, currencies) ? 1 : 0);
             }
 
-            var itemRowNeedsConversion = Enumerable.Range(0, prItems.Count)
-                .Select(ItemRowNeedsConversion)
+            var itemRowNoteLines = Enumerable.Range(0, prItems.Count)
+                .Select(ItemRowNoteLines)
                 .ToList();
             const double conversionLineHeight = 8.5;
             // A row grows by one line when any vendor's price on it has a discount struck above it.
@@ -1161,7 +1216,7 @@ namespace Procure.Services.Export
                 .ToList();
             var itemRowHeights = itemDescLines
                 .Select((lines, index) => itemRowH + Math.Max(0, lines.Count - 1) * itemDescLineHeight
-                    + (itemRowNeedsConversion[index] ? conversionLineHeight : 0)
+                    + itemRowNoteLines[index] * conversionLineHeight
                     + (itemRowHasDiscount[index] ? conversionLineHeight : 0))
                 .ToList();
 
@@ -1195,6 +1250,26 @@ namespace Procure.Services.Export
             };
             int SummaryTextRowLines(Func<RequestForQuotation, string> valFunc) =>
                 Enumerable.Range(0, supplierCount).Select(i => SummaryTextLines(valFunc(selectedRfqs[i]), i).Count).DefaultIfEmpty(1).Max();
+            // The rows only a quote in several currencies or VAT types brings: the reverse charge, what it is
+            // paid in, and the rates it used (one a line).
+            var showRcRow = PcrNotes.ShowsRcRow(selectedRfqs);
+            var showPayRow = selectedRfqs.Any(rf => PcrNotes.PayText(rf) is not null);
+            var showRateRow = selectedRfqs.Any(rf => PcrNotes.RatesText(rf) is not null);
+            if (showPayRow) summaryTextSelectors = summaryTextSelectors.Append(rf => PcrNotes.PayText(rf) ?? "-").ToArray();
+            if (showRateRow) summaryTextSelectors = summaryTextSelectors.Append(rf => PcrNotes.RatesText(rf) ?? "-").ToArray();
+            var extraSummaryRows = (showRcRow ? 1 : 0) + (showPayRow ? 1 : 0) + (showRateRow ? 1 : 0);
+            // A charge in its own currency or VAT prints its note lines under it (its VAT, then "~ CUR"): each
+            // charge row grows by its tallest cell's.
+            var chargeNoteLines = new (Func<RequestForQuotation, decimal?> Amount, Func<RequestForQuotation, (string? Cur, string? Vat)> Own)[]
+            {
+                (rf => rf.Discount, rf => (rf.DiscountCurrency, rf.DiscountVatType)),
+                (rf => rf.Freight, rf => (rf.FreightCurrency, rf.FreightVatType)),
+                (rf => rf.OtherCharges, rf => (rf.OtherChargesCurrency, rf.OtherChargesVatType)),
+            }.Select(c => selectedRfqs.Select(rf => c.Amount(rf) is decimal a && a > 0m
+                    && PcrNotes.For(rf, string.IsNullOrWhiteSpace(c.Own(rf).Cur) ? CurrencyOf(rf) : c.Own(rf).Cur, c.Own(rf).Vat, a, conversion) is { } n
+                    ? n.Lines : 0).DefaultIfEmpty(0).Max())
+             .ToList();
+            var chargeNoteRows = chargeNoteLines.Sum() + (showRcRow ? 1 : 0);
             double summaryTextExtra = summaryTextSelectors.Sum(sel => (SummaryTextRowLines(sel) - 1) * vendorHeaderLineHeight);
 
             const int summaryRowsCount = 12;
@@ -1208,7 +1283,9 @@ namespace Procure.Services.Export
                 && selectedRfqs.Any(rfq => conversion.HasConversion(CurrencyOf(rfq)))
                 ? (8 + (showTaxableRow ? 1 : 0)) * conversionLineHeight
                 : 0;
-            double footerBlockNeeded = ((summaryRowsCount + (showTaxableRow ? 1 : 0)) * summaryRowH) + summaryConversionExtra + summaryTextExtra + afterTableGap + remarksBlockH + remarksGap
+            if (summaryConversionExtra == 0) summaryConversionExtra = chargeNoteRows * conversionLineHeight;
+            else summaryConversionExtra += ((showRcRow ? 1 : 0) + chargeNoteLines.Sum(l => Math.Max(0, l - 1))) * conversionLineHeight;
+            double footerBlockNeeded = ((summaryRowsCount + extraSummaryRows + (showTaxableRow ? 1 : 0)) * summaryRowH) + summaryConversionExtra + summaryTextExtra + afterTableGap + remarksBlockH + remarksGap
                 + (options.IncludeSignatureBoxes ? signatureBoxHeight : 0);
 
             // "Fit sheet to one page": work out how much the WHOLE natural-size page needs to shrink to
@@ -1260,7 +1337,7 @@ namespace Procure.Services.Export
                     // quantity from.
                     DrawText("-", colX[VendorQtyColIdx(i)], fbCenterY, font: "F1", fontSize: 8, align: "center", width: vendorQtyW[i]);
                     DrawMoneyCell(colX[VendorPriceColIdx(i)], vendorPriceW[i], fbCenterY, CellCur(cur), amt, fontSize: 8,
-                        rowTwoLines: fallbackNeedsConversion, rowTop: curY, rowHeight: rowH, sourceCurrency: cur);
+                        rowTwoLines: fallbackNeedsConversion, rowTop: curY, rowHeight: rowH, sourceCurrency: cur, quote: rfq);
                 }
                 DrawMoneyCell(colX[HistoricalColIdx()], historicalWidth, fbCenterY, CellCur(defaultCur), 0.00m, fontSize: 8);
                 curY -= rowH;
@@ -1314,10 +1391,12 @@ namespace Procure.Services.Export
                             // not necessarily the PR Quantity column two cells to the left - in its
                             // own real column now, not stacked into the price cell.
                             DrawFittedText(rfqItem.FormattedQuantity, colX[VendorQtyColIdx(i)] + 3, singleLineCenterY, font: "F1", baseFontSize: 7, align: "center", maxWidth: vendorQtyW[i] - 6, minFontSize: 5.0);
-                            DrawMoneyCell(colX[VendorPriceColIdx(i)], vendorPriceW[i], singleLineCenterY, CellCur(cur), netUnitPrice,
-                                fontSize: 7.5, showZeroAsDash: true, rowTwoLines: itemRowNeedsConversion[itemPos],
-                                rowTop: curY, rowHeight: rowH, sourceCurrency: cur,
-                                listAmount: rfqItem.HasLineDiscount ? rfqItem.QuotedUnitPrice : null);
+                            var lineCur = LineCurrencyOf(rfqItem, rfq);
+                            var cellCur = string.Equals(lineCur, cur, StringComparison.OrdinalIgnoreCase) ? CellCur(cur) : lineCur;
+                            DrawMoneyCell(colX[VendorPriceColIdx(i)], vendorPriceW[i], singleLineCenterY, cellCur, netUnitPrice,
+                                fontSize: 7.5, showZeroAsDash: true, rowTwoLines: itemRowNoteLines[itemPos] > 0,
+                                rowTop: curY, rowHeight: rowH, sourceCurrency: lineCur,
+                                listAmount: rfqItem.HasLineDiscount ? rfqItem.QuotedUnitPrice : null, quote: rfq, ownVat: rfqItem.VatType);
                         }
                         else
                         {
@@ -1353,7 +1432,7 @@ namespace Procure.Services.Export
                         // PR's estimate or a past purchase, not this RFQ's own quote currency).
                         var rowCur = string.IsNullOrWhiteSpace(rowLastPriceCurrency) ? HistoricalFallbackCurrency : rowLastPriceCurrency;
                         DrawMoneyCell(colX[HistoricalColIdx()], historicalWidth, singleLineCenterY, rowCur, rowLastPrice,
-                            fontSize: 7.5, showZeroAsDash: true, rowTwoLines: itemRowNeedsConversion[itemPos],
+                            fontSize: 7.5, showZeroAsDash: true, rowTwoLines: itemRowNoteLines[itemPos] > 0,
                             rowTop: curY, rowHeight: rowH);
                     }
                     else
@@ -1386,13 +1465,23 @@ namespace Procure.Services.Export
             // unlike a hand-placed "curY - 9.5" baseline that only ever fit the unshrunk row height.
             double SummaryTextY(double rowH) => curY - ((rowH - vendorHeaderLineHeight) / 2.0) - (vendorHeaderLineHeight * 0.75);
 
-            void DrawSummaryMoneyRow(string label, Func<RequestForQuotation, (decimal? amount, bool showZeroAsDash)> valFunc, bool isBold = false)
+            // chargeOf: a charge's own currency and VAT; the row then prints each in its own currency.
+            void DrawSummaryMoneyRow(string label, Func<RequestForQuotation, (decimal? amount, bool showZeroAsDash)> valFunc, bool isBold = false,
+                Func<RequestForQuotation, (string? Currency, string? Vat)>? chargeOf = null, bool parens = false)
             {
                 var values = selectedRfqs.Select(valFunc).ToList();
-                var rowTwoLines = PcrCurrencyConversion.RowNeedsTwoLines(
-                    conversion,
-                    values.Select((value, index) => value.amount.HasValue ? CurrencyOf(selectedRfqs[index]) : null));
-                double rowH = summaryRowH + (rowTwoLines ? conversionLineHeight : 0);
+                (string Cur, string? Vat) Own(int i)
+                {
+                    var q = CurrencyOf(selectedRfqs[i]);
+                    if (chargeOf is null) return (q, null);
+                    var (c, v) = chargeOf(selectedRfqs[i]);
+                    return (string.IsNullOrWhiteSpace(c) ? q : QuoteMath.Cur(c), v);
+                }
+                var noteLines = Enumerable.Range(0, supplierCount).Select(i => values[i].amount is { } a
+                    && PcrNotes.For(selectedRfqs[i], Own(i).Cur, Own(i).Vat, a, conversion) is { } n
+                    && (n.Label is not null || !values[i].showZeroAsDash || a > 0) ? n.Lines : 0).DefaultIfEmpty(0).Max();
+                var rowTwoLines = noteLines > 0;
+                double rowH = summaryRowH + noteLines * conversionLineHeight;
                 DrawRect(marginLeft, curY - rowH, tableWidth, rowH, lineWidth: 0.5);
                 var textY = SummaryTextY(rowH);
 
@@ -1403,11 +1492,14 @@ namespace Procure.Services.Export
                     var rfq = selectedRfqs[i];
                     var cur = string.IsNullOrWhiteSpace(rfq.Currency) ? "AED" : rfq.Currency.Trim();
                     var (amt, showDash) = values[i];
+                    var (ownCur, ownVat) = Own(i);
+                    var printed = string.Equals(ownCur, cur, StringComparison.OrdinalIgnoreCase) ? CellCur(cur) : ownCur;
                     // Spans the vendor's whole Qty+Price pair - no divider drawn through this band
                     // (see CloseCurrentPageTable), so the total reads as one merged figure.
-                    DrawMoneyCell(colX[VendorQtyColIdx(i)], VendorPairW(i), textY, CellCur(cur), amt,
+                    DrawMoneyCell(colX[VendorQtyColIdx(i)], VendorPairW(i), textY, printed, amt,
                         isBold: isBold, fontSize: 7.5, showZeroAsDash: showDash,
-                        rowTwoLines: rowTwoLines, rowTop: curY, rowHeight: rowH, sourceCurrency: cur);
+                        rowTwoLines: rowTwoLines, rowTop: curY, rowHeight: rowH, sourceCurrency: ownCur,
+                        parens: parens, quote: rfq, ownVat: ownVat);
                 }
 
                 curY -= rowH;
@@ -1434,13 +1526,13 @@ namespace Procure.Services.Export
             void DrawVatRow()
             {
                 // 5%: the VAT charged. RC: the VAT reported, in brackets (see ReverseChargeVatAmount).
-                static decimal VatShown(RequestForQuotation rf) =>
-                    rf.EffectiveVatAmount > 0 ? rf.EffectiveVatAmount : rf.ReverseChargeVatAmount;
-                static bool ShowsAmount(RequestForQuotation rf) =>
+                // With the reverse charge on its own row, this row is the VAT charged only.
+                decimal VatShown(RequestForQuotation rf) =>
+                    rf.EffectiveVatAmount > 0 || showRcRow ? rf.EffectiveVatAmount : rf.ReverseChargeVatAmount;
+                bool ShowsAmount(RequestForQuotation rf) =>
                     (rf.IsQuoteReceived || rf.PricedItemsCount > 0) && VatShown(rf) > 0;
 
-                var rowTwoLines = PcrCurrencyConversion.RowNeedsTwoLines(
-                    conversion, selectedRfqs.Select(rf => ShowsAmount(rf) ? CurrencyOf(rf) : null));
+                var rowTwoLines = selectedRfqs.Any(rf => ShowsAmount(rf) && PcrNotes.For(rf, CurrencyOf(rf), null, VatShown(rf), conversion) is not null);
                 double rowH = summaryRowH + (rowTwoLines ? conversionLineHeight : 0);
                 DrawRect(marginLeft, curY - rowH, tableWidth, rowH, lineWidth: 0.5);
                 var textY = SummaryTextY(rowH);
@@ -1452,9 +1544,9 @@ namespace Procure.Services.Export
                     var rf = selectedRfqs[i];
                     if (ShowsAmount(rf))
                     {
-                        DrawMoneyCell(colX[VendorQtyColIdx(i)], VendorPairW(i), textY, rf.VatType.Trim(), VatShown(rf),
+                        DrawMoneyCell(colX[VendorQtyColIdx(i)], VendorPairW(i), textY, VatLabelOf(rf), VatShown(rf),
                             fontSize: 7.5, rowTwoLines: rowTwoLines, rowTop: curY, rowHeight: rowH, sourceCurrency: CurrencyOf(rf),
-                            parens: rf.EffectiveVatAmount <= 0);
+                            parens: rf.EffectiveVatAmount <= 0, quote: rf);
                     }
                     else if (string.IsNullOrWhiteSpace(rf.VatType))
                     {
@@ -1464,7 +1556,7 @@ namespace Procure.Services.Export
                     {
                         // The type on the left and a dash where the amount would be, so the column of
                         // rates stays straight down the sheet whether or not a vendor has an amount.
-                        DrawText(rf.VatType.Trim(), colX[VendorQtyColIdx(i)] + 3, textY, font: "F1", fontSize: 7.5, align: "left");
+                        DrawText(VatLabelOf(rf), colX[VendorQtyColIdx(i)] + 3, textY, font: "F1", fontSize: 7.5, align: "left");
                         DrawText("-", colX[VendorQtyColIdx(i)], textY, font: "F1", fontSize: 7.5, align: "right", width: VendorPairW(i));
                     }
                 }
@@ -1481,22 +1573,24 @@ namespace Procure.Services.Export
             DrawSummaryMoneyRow("Total Price Excl. VAT",
                 rf => (HasQuote(rf) ? (rf.BaseAmount > 0 ? rf.BaseAmount : (rf.QuoteAmount ?? 0m)) : (decimal?)null, false));
 
+            // Discount, freight and other charges print in their own currency and VAT, with what they are in
+            // the quote's currency under them; the rows that add them up use that.
             DrawSummaryMoneyRow("Discount",
-                rf => (rf.Discount, true));
+                rf => (rf.Discount, true), chargeOf: rf => (rf.DiscountCurrency, rf.DiscountVatType));
 
             // Unclamped — the model clamps only the final NetTaxable; the early clamp made the
             // printed breakdown fail arithmetic checks in the discount-exceeds-base edge case.
             DrawSummaryMoneyRow("Total Price Excl. VAT After Discount",
                 rf => (HasQuote(rf)
-                    ? ((rf.BaseAmount > 0 ? rf.BaseAmount : (rf.QuoteAmount ?? 0m)) - (rf.Discount ?? 0m))
+                    ? ((rf.BaseAmount > 0 ? rf.BaseAmount : (rf.QuoteAmount ?? 0m)) - PcrNotes.InQuote(rf, rf.Discount, rf.DiscountCurrency))
                     : (decimal?)null, false),
                 isBold: true);
 
             DrawSummaryMoneyRow("Freight/Shipping Charges",
-                rf => (rf.Freight, true));
+                rf => (rf.Freight, true), chargeOf: rf => (rf.FreightCurrency, rf.FreightVatType));
 
             DrawSummaryMoneyRow("Other Charges",
-                rf => (rf.OtherCharges, true));
+                rf => (rf.OtherCharges, true), chargeOf: rf => (rf.OtherChargesCurrency, rf.OtherChargesVatType));
 
             // Discounted total + freight + other charges: the figure VAT is worked out on.
             if (showTaxableRow)
@@ -1506,9 +1600,20 @@ namespace Procure.Services.Export
 
             DrawVatRow();
 
+            // Reported, not paid: in brackets, and only when a quote has it beside other VAT.
+            if (showRcRow)
+                DrawSummaryMoneyRow("Reverse Charge VAT",
+                    rf => (HasQuote(rf) && rf.ReverseChargeVatAmount > 0 ? rf.ReverseChargeVatAmount : (decimal?)null, false), parens: true);
+
             DrawSummaryMoneyRow("Total Price Incl. VAT",
                 rf => (HasQuote(rf) ? rf.TotalLandedCost : (decimal?)null, false),
                 isBold: true);
+
+            if (showPayRow)
+                DrawSummaryTextRow("Payable in", rf => PcrNotes.PayText(rf) ?? "-");
+
+            if (showRateRow)
+                DrawSummaryTextRow("Exchange Rate", rf => PcrNotes.RatesText(rf) ?? "-");
 
             DrawSummaryTextRow("Payment Terms",
                 rf => (string.IsNullOrWhiteSpace(rf.PaymentTerms) ? "-" : rf.PaymentTerms));

@@ -103,6 +103,24 @@ namespace Procure.Models
         [ObservableProperty]
         public partial string Notes { get; set; } = string.Empty;
 
+        /// <summary>This line's own currency and VAT ("5%", "RC", "V0"); null means "the quote's". An
+        /// all-default quote has none, so it saves and totals exactly as before (see QuoteMath).</summary>
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(TagText))]
+        [NotifyPropertyChangedFor(nameof(HasOverride))]
+        [NotifyPropertyChangedFor(nameof(FormattedLineTotal))]
+        public partial string? Currency { get; set; }
+
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(TagText))]
+        [NotifyPropertyChangedFor(nameof(HasOverride))]
+        public partial string? VatType { get; set; }
+
+        /// <summary>"USD · RC" where this line differs from its quote; empty when it follows.</summary>
+        public string TagText => Utilities.QuoteMath.Tag(Currency, VatType);
+
+        public bool HasOverride => TagText.Length > 0;
+
         [ObservableProperty]
         public partial int SortOrder { get; set; }
 
@@ -164,6 +182,14 @@ namespace Procure.Models
                     {
                         QuotedUnitPrice = parsed;
                         PriceNote = string.Empty;
+                    }
+                    else if (Utilities.SmartPriceParser.ParseWithDetectedCurrency(text) is { Amount: not null, Currency: { } typedCurrency }
+                             && Utilities.SmartPriceParser.TryParse(text, typedCurrency, out var typedAmount, out _) && typedAmount.HasValue)
+                    {
+                        // "1240 usd", "$1,240": a price in that currency - the line now carries it.
+                        QuotedUnitPrice = typedAmount;
+                        PriceNote = string.Empty;
+                        Currency = typedCurrency;
                     }
                     else
                     {
@@ -267,7 +293,9 @@ namespace Procure.Models
             {
                 if (IsQuoted && QuotedUnitPrice.HasValue && QuotedUnitPrice.Value > 0)
                 {
-                    return LineTotal.ToString("N2", CultureInfo.InvariantCulture);
+                    // A line in its own currency says so; the others are in the quote's.
+                    var total = LineTotal.ToString("N2", CultureInfo.InvariantCulture);
+                    return string.IsNullOrWhiteSpace(Currency) ? total : $"{Utilities.QuoteMath.Cur(Currency)} {total}";
                 }
                 return "-";
             }

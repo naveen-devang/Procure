@@ -158,6 +158,8 @@ namespace Procure.PageModels
             UndoDeleteService? undo = null)
         {
             _undo = undo;
+            foreach (var tag in RfqChargeTags) tag.Changed = RecalculateRfqTotals;
+            foreach (var tag in BatchRfqChargeTags) tag.Changed = RecalculateBatchRfqTotals;
             _prRepo = prRepo;
             _customColumnRepo = customColumnRepo;
             _csvExportService = csvExportService;

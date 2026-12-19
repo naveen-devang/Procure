@@ -44,6 +44,8 @@ namespace Procure.Data
                 TaskReminders.SelfCheck();
                 RfqOrder.SelfCheck();
                 LineNumbersSelfCheck.Run();
+                QuoteLineOrderSelfCheck.Run();
+                QuoteMathSelfCheck.Run();
                 Procure.Models.RequestForQuotation.ApprovalSelfCheck();
                 ReleaseNotesFormat.SelfCheck();
                 UpdateDownloadCoordinatorSelfCheck.Run();

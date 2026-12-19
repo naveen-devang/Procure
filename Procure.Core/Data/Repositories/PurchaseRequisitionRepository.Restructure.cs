@@ -128,15 +128,19 @@ VALUES (@Id, @PrId, @ItemName, @Quantity, @Unit, @EstimatedUnitPrice, @Notes, @S
                             DeliveryLeadTime = rfq.DeliveryLeadTime,
                             Warranty = rfq.Warranty,
                             TechnicalApproval = rfq.TechnicalApproval,
-                            Currency = rfq.Currency
+                            Currency = rfq.Currency,
+                            Rates = rfq.Rates,
+                            FreightCurrency = rfq.FreightCurrency, FreightVatType = rfq.FreightVatType,
+                            OtherChargesCurrency = rfq.OtherChargesCurrency, OtherChargesVatType = rfq.OtherChargesVatType,
+                            DiscountCurrency = rfq.DiscountCurrency, DiscountVatType = rfq.DiscountVatType
                         };
                         masterPr.Rfqs.Add(newRfq);
 
                         using var rfqCmd = connection.CreateCommand();
                         rfqCmd.Transaction = tx;
                         rfqCmd.CommandText = @"
-INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, Warranty, TechnicalApproval, SortOrder)
-VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @Warranty, @TechnicalApproval, " + DatabaseConstants.SqlNextRfqSortOrder + @");";
+INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, Warranty, TechnicalApproval, Rates, " + ChargeColumns + @", SortOrder)
+VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @Warranty, @TechnicalApproval, @Rates, " + ChargeValues + ", " + DatabaseConstants.SqlNextRfqSortOrder + @");";
 
                         rfqCmd.Parameters.AddWithValue("@Id", newRfq.Id.ToString());
                         rfqCmd.Parameters.AddWithValue("@PrId", masterPr.Id.ToString());
@@ -155,6 +159,8 @@ VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @Qu
                         rfqCmd.Parameters.AddWithValue("@DeliveryLeadTime", newRfq.DeliveryLeadTime ?? string.Empty);
                         rfqCmd.Parameters.AddWithValue("@Warranty", newRfq.Warranty ?? string.Empty);
                         rfqCmd.Parameters.AddWithValue("@TechnicalApproval", newRfq.TechnicalApproval ?? string.Empty);
+                        rfqCmd.Parameters.AddWithValue("@Rates", newRfq.Rates ?? string.Empty);
+                        AddChargeParameters(rfqCmd, newRfq);
                         rfqCmd.Parameters.AddWithValue("@Currency", newRfq.Currency ?? "AED");
 
                         await rfqCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
@@ -189,6 +195,8 @@ VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @Qu
                                     Discount = srcRfqItem.Discount,
                                     LastPrice = srcRfqItem.LastPrice,
                                     LastPriceCurrency = srcRfqItem.LastPriceCurrency,
+                                    Currency = srcRfqItem.Currency,
+                                    VatType = srcRfqItem.VatType,
                                     PriceNote = srcRfqItem.PriceNote,
                                     Notes = srcRfqItem.Notes,
                                     SortOrder = rfqItemSort++
@@ -198,8 +206,8 @@ VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @Qu
                                 using var rfqItemCmd = connection.CreateCommand();
                                 rfqItemCmd.Transaction = tx;
                                 rfqItemCmd.CommandText = @"
-INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency)
-VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency);";
+INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency, Currency, VatType)
+VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency, @Currency, @VatType);";
 
                                 rfqItemCmd.Parameters.AddWithValue("@Id", newRfqItem.Id.ToString());
                                 rfqItemCmd.Parameters.AddWithValue("@RfqId", newRfq.Id.ToString());
@@ -215,6 +223,8 @@ VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedU
                                 rfqItemCmd.Parameters.AddWithValue("@Notes", newRfqItem.Notes ?? string.Empty);
                                 rfqItemCmd.Parameters.AddWithValue("@SortOrder", newRfqItem.SortOrder);
                                 rfqItemCmd.Parameters.AddWithValue("@LastPriceCurrency", (object?)newRfqItem.LastPriceCurrency ?? DBNull.Value);
+                                rfqItemCmd.Parameters.AddWithValue("@Currency", (object?)newRfqItem.Currency ?? DBNull.Value);
+                                rfqItemCmd.Parameters.AddWithValue("@VatType", (object?)newRfqItem.VatType ?? DBNull.Value);
 
                                 await rfqItemCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
                             }
@@ -326,7 +336,13 @@ WHERE Id = @Id;";
                 // Value exactly — rounding every component independently let them drift apart by
                 // up to ~2 cents, re-arming the startup Value repair on a future schema bump.
                 decimal? baseAmount = null;
-                if (quote != null && factor > 0)
+                if (quote != null && factor > 0 && quote.IsMixed)
+                {
+                    // Lines in several currencies or VAT rates: no single VAT factor backs the base out
+                    // of the value, so the quote's own (converted) base is scaled like its charges.
+                    baseAmount = Math.Round(quote.BaseAmount * factor, 2);
+                }
+                else if (quote != null && factor > 0)
                 {
                     var vatFactor = vatType == "5%" ? 1.05m : 1.0m;
                     var net = Math.Round(allocatedValue / vatFactor, 2);
@@ -350,7 +366,11 @@ WHERE Id = @Id;";
                     BaseAmount = baseAmount,
                     Freight = freight,
                     OtherCharges = otherCharges,
-                    Discount = discount
+                    Discount = discount,
+                    Rates = quote?.Rates ?? string.Empty,
+                    FreightCurrency = quote?.FreightCurrency, FreightVatType = quote?.FreightVatType,
+                    OtherChargesCurrency = quote?.OtherChargesCurrency, OtherChargesVatType = quote?.OtherChargesVatType,
+                    DiscountCurrency = quote?.DiscountCurrency, DiscountVatType = quote?.DiscountVatType
                 };
                 pr.Pos.Add(po);
 
@@ -362,8 +382,8 @@ WHERE Id = @Id;";
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO PurchaseOrder (Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType)
-VALUES (@Id, @PrId, @PoNo, @Vendor, @LinkedRfqId, @Value, @Status, @Date, @CombinedPrs, @Currency, @BaseAmount, @Freight, @OtherCharges, @Discount, @VatType);
+INSERT INTO PurchaseOrder (Id, PrId, PoNo, Vendor, LinkedRfqId, Value, Status, Date, CombinedPrs, Currency, BaseAmount, Freight, OtherCharges, Discount, VatType, Rates, " + ChargeColumns + @")
+VALUES (@Id, @PrId, @PoNo, @Vendor, @LinkedRfqId, @Value, @Status, @Date, @CombinedPrs, @Currency, @BaseAmount, @Freight, @OtherCharges, @Discount, @VatType, @Rates, " + ChargeValues + @");
 
 UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE Id = @PrId;";
 
@@ -382,6 +402,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                 cmd.Parameters.AddWithValue("@OtherCharges", po.OtherCharges.HasValue ? (object)po.OtherCharges.Value : DBNull.Value);
                 cmd.Parameters.AddWithValue("@Discount", po.Discount.HasValue ? (object)po.Discount.Value : DBNull.Value);
                 cmd.Parameters.AddWithValue("@VatType", po.VatType);
+                cmd.Parameters.AddWithValue("@Rates", po.Rates ?? string.Empty);
+                AddChargeParameters(cmd, po);
                 cmd.Parameters.AddWithValue("@PrStatus", pr.Status);
                 cmd.Parameters.AddWithValue("@UpdatedAt", DateTime.Now.ToString("o"));
 
@@ -415,6 +437,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                             Unit = quoteItem.Unit,
                             UnitPrice = quoteItem.QuotedUnitPrice,
                             Discount = quoteItem.Discount,
+                            Currency = quoteItem.Currency,
+                            VatType = quoteItem.VatType,
                             SortOrder = lineSort++
                         };
                         po.Items.Add(poItem);
@@ -422,8 +446,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                         using var lineCmd = connection.CreateCommand();
                         lineCmd.Transaction = tx;
                         lineCmd.CommandText = @"
-INSERT INTO PurchaseOrderItem (Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder)
-VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPrice, @Discount, @LineTotal, @SortOrder);";
+INSERT INTO PurchaseOrderItem (Id, PoId, PrItemId, RfqItemId, ItemName, Quantity, Unit, UnitPrice, Discount, LineTotal, SortOrder, Currency, VatType)
+VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPrice, @Discount, @LineTotal, @SortOrder, @Currency, @VatType);";
 
                         lineCmd.Parameters.AddWithValue("@Id", poItem.Id.ToString());
                         lineCmd.Parameters.AddWithValue("@PoId", po.Id.ToString());
@@ -436,6 +460,8 @@ VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPri
                         lineCmd.Parameters.AddWithValue("@Discount", poItem.Discount.HasValue ? (double)poItem.Discount.Value : (object)DBNull.Value);
                         lineCmd.Parameters.AddWithValue("@LineTotal", (double)poItem.LineTotal);
                         lineCmd.Parameters.AddWithValue("@SortOrder", poItem.SortOrder);
+                        lineCmd.Parameters.AddWithValue("@Currency", (object?)poItem.Currency ?? DBNull.Value);
+                        lineCmd.Parameters.AddWithValue("@VatType", (object?)poItem.VatType ?? DBNull.Value);
 
                         await lineCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
                     }
@@ -472,13 +498,18 @@ VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPri
             // are its base; the typed lump sum, minus what priced rows already cover, is split
             // equally across the PRs without priced rows; header charges are apportioned pro-rata
             // by base share (equal split when nothing is priced).
+            // A line in another currency counts at the quote's rate (QuoteMath), so every base below is in
+            // the quote's own currency.
+            var templateRates = Utilities.QuoteMath.ParseRates(rfqTemplate.Rates);
             var prShares = new List<(PurchaseRequisition Pr, List<RfqItem> Items, decimal Base)>();
             decimal totalQuotedSum = 0m;
             int unpricedCount = 0;
             foreach (var pr in targetPrs)
             {
                 var items = batchItemList.Where(bi => bi.Notes == pr.PrNo || (pr.Items != null && pr.Items.Any(pi => pi.Id == bi.PrItemId))).ToList();
-                var quotedSum = items.Where(i => i.IsQuoted).Sum(i => i.LineTotal);
+                var quotedSum = Math.Round(Utilities.QuoteMath.Compute(rfqTemplate.Currency, rfqTemplate.VatType,
+                    items.Where(i => i.IsQuoted).Select(i => new Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType)),
+                    0m, 0m, 0m, templateRates).Base, 2);
                 prShares.Add((pr, items, quotedSum));
                 totalQuotedSum += quotedSum;
                 if (quotedSum <= 0) unpricedCount++;
@@ -505,33 +536,38 @@ VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPri
             }
             var totalBase = prShares.Sum(s => s.Base);
 
-            decimal?[] ApportionAcrossPrs(decimal? whole)
+            // weights[i]: PR i's part of the whole; all zero splits equally.
+            decimal?[] ApportionAcrossPrs(decimal? whole, decimal[] weights)
             {
                 var shares = new decimal?[prShares.Count];
                 if (!whole.HasValue || whole.Value == 0m) return shares;
+                var total = weights.Sum();
+                if (total <= 0m) weights = Enumerable.Repeat(1m, prShares.Count).ToArray();
+                total = weights.Sum();
+                // The last PR with a part absorbs the rounding remainder so the shares sum exactly.
+                var last = Array.FindLastIndex(weights, w => w > 0m);
                 decimal assigned = 0m;
                 for (int i = 0; i < prShares.Count; i++)
                 {
-                    decimal share;
-                    if (i == prShares.Count - 1)
-                    {
-                        // The last PR absorbs the rounding remainder so the shares sum exactly.
-                        share = Math.Max(0m, whole.Value - assigned);
-                    }
-                    else
-                    {
-                        var weight = totalBase > 0 ? prShares[i].Base / totalBase : 1m / prShares.Count;
-                        share = Math.Round(whole.Value * weight, 2);
-                        assigned += share;
-                    }
+                    if (weights[i] <= 0m) continue;
+                    var share = i == last ? Math.Max(0m, whole.Value - assigned) : Math.Round(whole.Value * weights[i] / total, 2);
+                    if (i != last) assigned += share;
                     shares[i] = share > 0m ? share : null;
                 }
                 return shares;
             }
 
-            var freightShares = ApportionAcrossPrs(rfqTemplate.Freight);
-            var otherChargesShares = ApportionAcrossPrs(rfqTemplate.OtherCharges);
-            var discountShares = ApportionAcrossPrs(rfqTemplate.Discount);
+            var baseWeights = prShares.Select(s => Math.Max(0m, s.Base)).ToArray();
+            var freightShares = ApportionAcrossPrs(rfqTemplate.Freight, baseWeights);
+            var otherChargesShares = ApportionAcrossPrs(rfqTemplate.OtherCharges, baseWeights);
+            // A discount in its own currency or VAT comes off those lines only, so it goes to the PRs that
+            // have them, by their share of them: no PR gets a discount it has nothing to take it off.
+            var discountPinned = !string.IsNullOrWhiteSpace(rfqTemplate.DiscountCurrency) || !string.IsNullOrWhiteSpace(rfqTemplate.DiscountVatType);
+            var discountShares = ApportionAcrossPrs(rfqTemplate.Discount, discountPinned
+                ? prShares.Select(s => Math.Max(0m, Utilities.QuoteMath.GroupLines(
+                    s.Items.Where(i => i.IsQuoted).Select(i => new Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType)),
+                    rfqTemplate.DiscountCurrency, rfqTemplate.DiscountVatType, rfqTemplate.Currency, rfqTemplate.VatType))).ToArray()
+                : baseWeights);
 
             for (int prIndex = 0; prIndex < prShares.Count; prIndex++)
             {
@@ -559,8 +595,19 @@ VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPri
                     Warranty = rfqTemplate.Warranty,
                     TechnicalApproval = rfqTemplate.TechnicalApproval,
                     SharedPrs = sharedPrNumbers,
+                    // A charge this PR has no part of has no currency or VAT of its own either.
+                    FreightCurrency = freightShares[prIndex].HasValue ? rfqTemplate.FreightCurrency : null,
+                    FreightVatType = freightShares[prIndex].HasValue ? rfqTemplate.FreightVatType : null,
+                    OtherChargesCurrency = otherChargesShares[prIndex].HasValue ? rfqTemplate.OtherChargesCurrency : null,
+                    OtherChargesVatType = otherChargesShares[prIndex].HasValue ? rfqTemplate.OtherChargesVatType : null,
+                    DiscountCurrency = discountShares[prIndex].HasValue ? rfqTemplate.DiscountCurrency : null,
+                    DiscountVatType = discountShares[prIndex].HasValue ? rfqTemplate.DiscountVatType : null,
                     Items = new ObservableCollection<RfqItem>()
                 };
+                // Only the rates this PR's own lines and charges need.
+                var prUsed = Utilities.QuoteMath.UsedCurrencies(rfq.Currency,
+                    prSpecificItems.Where(i => i.IsQuoted).Select(i => new Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType)), rfq.MoneyCharges());
+                rfq.Rates = Utilities.QuoteMath.FormatRates(templateRates.Where(r => prUsed.Contains(Utilities.QuoteMath.Cur(r.Key))).ToDictionary(r => r.Key, r => r.Value));
                 pr.Rfqs.Add(rfq);
 
                 if (pr.Status == ProcurementStatus.PrRaised)
@@ -571,8 +618,8 @@ VALUES (@Id, @PoId, @PrItemId, @RfqItemId, @ItemName, @Quantity, @Unit, @UnitPri
                 using var cmd = connection.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = @"
-INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, SortOrder)
-VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @SharedPrs, @Warranty, @TechnicalApproval, " + DatabaseConstants.SqlNextRfqSortOrder + @");
+INSERT INTO RequestForQuotation (Id, PrId, RfqNo, Vendor, Status, SentDate, QuoteReceivedDate, QuoteAmount, PaymentTerms, VatType, Freight, OtherCharges, Discount, Incoterms, DeliveryLeadTime, Currency, SharedPrs, Warranty, TechnicalApproval, Rates, " + ChargeColumns + @", SortOrder)
+VALUES (@Id, @PrId, @RfqNo, @Vendor, @Status, @SentDate, @QuoteReceivedDate, @QuoteAmount, @PaymentTerms, @VatType, @Freight, @OtherCharges, @Discount, @Incoterms, @DeliveryLeadTime, @Currency, @SharedPrs, @Warranty, @TechnicalApproval, @Rates, " + ChargeValues + ", " + DatabaseConstants.SqlNextRfqSortOrder + @");
 
 UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE Id = @PrId;";
 
@@ -595,6 +642,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                 cmd.Parameters.AddWithValue("@SharedPrs", rfq.SharedPrs);
                 cmd.Parameters.AddWithValue("@Warranty", rfq.Warranty ?? string.Empty);
                 cmd.Parameters.AddWithValue("@TechnicalApproval", rfq.TechnicalApproval ?? string.Empty);
+                cmd.Parameters.AddWithValue("@Rates", rfq.Rates ?? string.Empty);
+                AddChargeParameters(cmd, rfq);
                 cmd.Parameters.AddWithValue("@PrStatus", pr.Status);
                 cmd.Parameters.AddWithValue("@UpdatedAt", DateTime.Now.ToString("o"));
 
@@ -617,6 +666,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                         Discount = bi.Discount,
                         LastPrice = bi.LastPrice,
                         LastPriceCurrency = bi.LastPriceCurrency,
+                        Currency = bi.Currency,
+                        VatType = bi.VatType,
                         Notes = bi.Notes,
                         SortOrder = sort++
                     };
@@ -625,8 +676,8 @@ UPDATE PurchaseRequisition SET Status = @PrStatus, UpdatedAt = @UpdatedAt WHERE 
                     using var itemCmd = connection.CreateCommand();
                     itemCmd.Transaction = tx;
                     itemCmd.CommandText = @"
-INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency)
-VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency);";
+INSERT INTO RfqItem (Id, RfqId, PrItemId, ItemName, Quantity, Unit, IsQuoted, QuotedUnitPrice, Discount, LastPrice, PriceNote, Notes, SortOrder, LastPriceCurrency, Currency, VatType)
+VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedUnitPrice, @Discount, @LastPrice, @PriceNote, @Notes, @SortOrder, @LastPriceCurrency, @Currency, @VatType);";
 
                     itemCmd.Parameters.AddWithValue("@Id", rfqItem.Id.ToString());
                     itemCmd.Parameters.AddWithValue("@RfqId", rfq.Id.ToString());
@@ -642,6 +693,8 @@ VALUES (@Id, @RfqId, @PrItemId, @ItemName, @Quantity, @Unit, @IsQuoted, @QuotedU
                     itemCmd.Parameters.AddWithValue("@Notes", rfqItem.Notes ?? string.Empty);
                     itemCmd.Parameters.AddWithValue("@SortOrder", rfqItem.SortOrder);
                     itemCmd.Parameters.AddWithValue("@LastPriceCurrency", (object?)rfqItem.LastPriceCurrency ?? DBNull.Value);
+                    itemCmd.Parameters.AddWithValue("@Currency", (object?)rfqItem.Currency ?? DBNull.Value);
+                    itemCmd.Parameters.AddWithValue("@VatType", (object?)rfqItem.VatType ?? DBNull.Value);
 
                     await itemCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
                 }

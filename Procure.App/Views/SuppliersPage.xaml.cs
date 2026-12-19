@@ -190,6 +190,7 @@ public sealed partial class SuppliersPage : Page
         var package = new DataPackage();
         package.SetText(text);
         Clipboard.SetContent(package);
+        try { Clipboard.Flush(); } catch { /* still pasteable while Procure is open */ }   // survives closing the app
         CopyTopButton.Content = "Copied";
         await System.Threading.Tasks.Task.Delay(1800);
         CopyTopButton.Content = "Copy top 3 (names + emails)";

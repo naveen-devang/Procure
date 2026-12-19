@@ -152,6 +152,31 @@ namespace Procure.Models
         [ObservableProperty]
         public partial string SharedPrs { get; set; } = string.Empty;
 
+        /// <summary>Exchange rates the quote was priced at, for the currencies its lines use other than
+        /// its own: "USD=3.6725" is 1 USD = 3.6725 of <see cref="Currency"/>. Empty when every line is in
+        /// the quote's currency. Saved with the quote so its totals never move when Settings changes.</summary>
+        [ObservableProperty]
+        public partial string Rates { get; set; } = string.Empty;
+
+        // Each charge's own currency and VAT; null follows the quote (Currency / VatType), as a line's does.
+        [ObservableProperty] public partial string? FreightCurrency { get; set; }
+        [ObservableProperty] public partial string? FreightVatType { get; set; }
+        [ObservableProperty] public partial string? OtherChargesCurrency { get; set; }
+        [ObservableProperty] public partial string? OtherChargesVatType { get; set; }
+        [ObservableProperty] public partial string? DiscountCurrency { get; set; }
+        [ObservableProperty] public partial string? DiscountVatType { get; set; }
+        partial void OnFreightCurrencyChanged(string? value) => NotifyCalculationsChanged();
+        partial void OnFreightVatTypeChanged(string? value) => NotifyCalculationsChanged();
+        partial void OnOtherChargesCurrencyChanged(string? value) => NotifyCalculationsChanged();
+        partial void OnOtherChargesVatTypeChanged(string? value) => NotifyCalculationsChanged();
+        partial void OnDiscountCurrencyChanged(string? value) => NotifyCalculationsChanged();
+        partial void OnDiscountVatTypeChanged(string? value) => NotifyCalculationsChanged();
+
+        /// <summary>Freight, other charges and discount for <see cref="Utilities.QuoteMath"/>, each in its own currency and VAT.</summary>
+        public IReadOnlyList<Utilities.MoneyLine> MoneyCharges() => Utilities.QuoteMath.Charges(
+            FreightAmount, FreightCurrency, FreightVatType, OtherChargesAmount, OtherChargesCurrency, OtherChargesVatType,
+            DiscountAmount, DiscountCurrency, DiscountVatType);
+
         [ObservableProperty]
         public partial ObservableCollection<RfqItem> Items { get; set; } = new();
 
@@ -243,19 +268,32 @@ namespace Procure.Models
 
         public bool HasDiscount => Discount.HasValue && Discount.Value > 0;
 
-        public decimal BaseAmount
+        /// <summary>Every money figure on this quote, in its main currency, from the one rule in
+        /// <see cref="Utilities.QuoteMath"/>. Lines that carry their own currency or VAT are grouped and
+        /// converted at <see cref="Rates"/>; a quote whose lines all follow it gives today's figures.
+        /// Worked out on every read, as the item sums always were.</summary>
+        public Utilities.QuoteTotals Totals => Utilities.QuoteMath.Compute(Currency, VatType, MoneyLines(), MoneyCharges(),
+            string.IsNullOrEmpty(Rates) ? null : Utilities.QuoteMath.ParseRates(Rates));
+
+        private IEnumerable<Utilities.MoneyLine> MoneyLines()
         {
-            get
-            {
-                if (HasLineItems)
-                {
-                    var itemsSum = Items.Where(i => i.IsQuoted).Sum(i => i.LineTotal);
-                    if (itemsSum > 0 || PricedItemsCount > 0)
-                        return itemsSum;
-                }
-                return QuoteAmount ?? 0m;
-            }
+            // Priced lines when there are any; otherwise the lump sum (also what a board-only read,
+            // whose lines are not loaded, has - QuoteAmount is the saved base).
+            if (HasLineItems && (PricedItemsCount > 0 || Items.Any(i => i.IsQuoted && i.LineTotal > 0)))
+                return Items.Where(i => i.IsQuoted).Select(i => new Utilities.MoneyLine(i.LineTotal, i.Currency, i.VatType));
+            return new[] { new Utilities.MoneyLine(QuoteAmount ?? 0m, null, null) };
         }
+
+        public bool IsMixed => Totals.IsMixed;
+
+        /// <summary>Lines in another currency than the quote's - its figures are then conversions. A board-only
+        /// read cannot see its lines; a saved rate means it has some.</summary>
+        public bool HasForeignLines => ItemsLoaded ? Totals.HasForeignLines : !string.IsNullOrEmpty(Rates);
+
+        /// <summary>"AED 10,800.00 + USD 2,480.00" when the vendor is paid in more than one currency.</summary>
+        public string PayText => Totals.PayText;
+
+        public decimal BaseAmount => Totals.Base;
 
         public decimal FreightAmount => Freight ?? 0m;
 
@@ -263,112 +301,69 @@ namespace Procure.Models
 
         public decimal DiscountAmount => Discount ?? 0m;
 
-        public decimal NetTaxableAmount => Math.Max(0m, (BaseAmount + FreightAmount + OtherChargesAmount) - DiscountAmount);
+        public decimal NetTaxableAmount => Totals.Taxable;
 
-        public decimal EffectiveVatAmount => (VatType == "5%") ? NetTaxableAmount * 0.05m : 0m;
+        public decimal EffectiveVatAmount => Totals.Vat;
 
         /// <summary>Reverse charge: the buyer works out 5% VAT on the taxable amount and reports it,
         /// but pays the supplier only the taxable amount. Shown on the PCR sheet, never part of
-        /// <see cref="EffectiveVatAmount"/> or any total.</summary>
-        public decimal ReverseChargeVatAmount => VatType == "RC" ? NetTaxableAmount * 0.05m : 0m;
+        /// <see cref="EffectiveVatAmount"/> or any total. With mixed lines, only the RC lines'.</summary>
+        public decimal ReverseChargeVatAmount => Totals.RcVat;
 
-        public decimal DisplayTotalAmount => NetTaxableAmount + EffectiveVatAmount;
+        public decimal DisplayTotalAmount => Totals.Total;
 
         public decimal TotalLandedCost => DisplayTotalAmount;
 
-        public string FormattedDisplayAmount
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (DisplayTotalAmount % 1 == 0) ? $"{cur} {DisplayTotalAmount:N0}" : $"{cur} {DisplayTotalAmount:N2}";
-            }
-        }
+        /// <summary>A figure in the quote's currency, "≈ " in front when foreign lines were converted into it.</summary>
+        private string Money(decimal amount) =>
+            (HasForeignLines ? "≈ " : string.Empty) + Utilities.MoneyFormat.Format(Currency, amount);
 
-        public string FormattedBaseAmount
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (BaseAmount % 1 == 0) ? $"{cur} {BaseAmount:N0}" : $"{cur} {BaseAmount:N2}";
-            }
-        }
+        public string FormattedDisplayAmount => Money(DisplayTotalAmount);
 
-        public string FormattedFreight
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (FreightAmount % 1 == 0) ? $"{cur} {FreightAmount:N0}" : $"{cur} {FreightAmount:N2}";
-            }
-        }
+        public string FormattedBaseAmount => Money(BaseAmount);
 
-        public string FormattedOtherCharges
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (OtherChargesAmount % 1 == 0) ? $"{cur} {OtherChargesAmount:N0}" : $"{cur} {OtherChargesAmount:N2}";
-            }
-        }
+        /// <summary>A charge in its own currency, its VAT after it when that differs: "USD 200.00 · RC".</summary>
+        private string Charge(decimal amount, string? currency, string? vatType) =>
+            Utilities.MoneyFormat.Format(string.IsNullOrWhiteSpace(currency) ? Currency : Utilities.QuoteMath.Cur(currency), amount) + VatSuffix(vatType);
 
-        public string FormattedDiscount
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (DiscountAmount % 1 == 0) ? $"{cur} {DiscountAmount:N0}" : $"{cur} {DiscountAmount:N2}";
-            }
-        }
+        private static string VatSuffix(string? vatType) =>
+            string.IsNullOrWhiteSpace(vatType) ? string.Empty : " · " + Utilities.QuoteMath.VatLabel(vatType);
 
-        public string FormattedVatAmount
-        {
-            get
-            {
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return (EffectiveVatAmount % 1 == 0) ? $"{cur} {EffectiveVatAmount:N0}" : $"{cur} {EffectiveVatAmount:N2}";
-            }
-        }
+        public string FormattedFreight => Charge(FreightAmount, FreightCurrency, FreightVatType);
+
+        public string FormattedOtherCharges => Charge(OtherChargesAmount, OtherChargesCurrency, OtherChargesVatType);
+
+        public string FormattedDiscount => Charge(DiscountAmount, DiscountCurrency, DiscountVatType);
+
+        public string FormattedVatAmount => Money(EffectiveVatAmount);
 
         public string FinancialBreakdownSummary
         {
             get
             {
-                if (BaseAmount <= 0)
+                var t = Totals;
+                if (t.Base <= 0)
                     return "Quote pending from vendor";
 
-                var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                var baseStr = (BaseAmount % 1 == 0) ? $"{cur} {BaseAmount:N0}" : $"{cur} {BaseAmount:N2}";
-                var parts = new List<string> { $"Base: {baseStr}" };
+                string Fmt(decimal x) => Utilities.MoneyFormat.Format(Currency, x);
+                var parts = new List<string> { $"Base: {(t.HasForeignLines ? "≈ " : "")}{Fmt(t.Base)}" };
+                if (HasFreight) parts.Add($"Freight: {FormattedFreight}");
+                if (HasOtherCharges) parts.Add($"Other: {FormattedOtherCharges}");
+                if (HasDiscount) parts.Add($"Discount: -{FormattedDiscount}");
 
-                if (HasFreight)
+                if (t.HasMixedVat)
                 {
-                    var frStr = (FreightAmount % 1 == 0) ? $"{cur} {FreightAmount:N0}" : $"{cur} {FreightAmount:N2}";
-                    parts.Add($"Freight: {frStr}");
+                    parts.Add($"VAT: {Fmt(t.Vat)}");
+                    if (t.RcVat > 0) parts.Add($"Reverse charge: ({Fmt(t.RcVat)})");
                 }
-
-                if (HasOtherCharges)
-                {
-                    var othStr = (OtherChargesAmount % 1 == 0) ? $"{cur} {OtherChargesAmount:N0}" : $"{cur} {OtherChargesAmount:N2}";
-                    parts.Add($"Other: {othStr}");
-                }
-
-                if (HasDiscount)
-                {
-                    var discStr = (DiscountAmount % 1 == 0) ? $"{cur} {DiscountAmount:N0}" : $"{cur} {DiscountAmount:N2}";
-                    parts.Add($"Discount: -{discStr}");
-                }
-
-                if (VatType == "5%")
-                {
-                    var vatStr = (EffectiveVatAmount % 1 == 0) ? $"{cur} {EffectiveVatAmount:N0}" : $"{cur} {EffectiveVatAmount:N2}";
-                    parts.Add($"5% VAT: {vatStr}");
-                }
+                else if (VatType == "5%")
+                    parts.Add($"5% VAT: {Fmt(t.Vat)}");
                 else if (VatType == "RC")
                     parts.Add("Reverse Charge (0% Tax)");
                 else
                     parts.Add("Zero-Rated (0% Tax)");
 
+                if (t.PayText.Length > 0) parts.Add("Pay: " + t.PayText);
                 return string.Join("  •  ", parts);
             }
         }
@@ -379,9 +374,9 @@ namespace Procure.Models
 
         public bool HasIncoterms => !string.IsNullOrWhiteSpace(Incoterms);
 
-        public bool HasVatBreakdown => VatType == "5%" && BaseAmount > 0;
+        public bool HasVatBreakdown => (Totals.HasMixedVat ? EffectiveVatAmount > 0 : VatType == "5%") && BaseAmount > 0;
 
-        public string VatBadgeText => VatType switch
+        public string VatBadgeText => Totals.HasMixedVat ? "Mixed VAT" : VatType switch
         {
             "5%" => "5% VAT",
             "RC" => "VAT: RC",
@@ -390,11 +385,11 @@ namespace Procure.Models
         };
 
         public string FormattedFreightBadge => HasFreight
-            ? $"+ {(string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency)} {FreightAmount:N0} Freight"
+            ? $"+ {Utilities.QuoteMath.Cur(string.IsNullOrWhiteSpace(FreightCurrency) ? Currency : FreightCurrency)} {FreightAmount:N0} Freight{VatSuffix(FreightVatType)}"
             : string.Empty;
 
         public string FormattedOtherChargesBadge => HasOtherCharges
-            ? $"+ {(string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency)} {OtherChargesAmount:N0} Other"
+            ? $"+ {Utilities.QuoteMath.Cur(string.IsNullOrWhiteSpace(OtherChargesCurrency) ? Currency : OtherChargesCurrency)} {OtherChargesAmount:N0} Other{VatSuffix(OtherChargesVatType)}"
             : string.Empty;
 
         public string FormattedLeadTimeBadge => HasDeliveryLeadTime
@@ -411,7 +406,8 @@ namespace Procure.Models
             {
                 if (!HasVatBreakdown) return string.Empty;
                 var cur = string.IsNullOrWhiteSpace(Currency) ? "AED" : Currency;
-                return $"(Base: {cur} {BaseAmount:N0} + VAT: {cur} {EffectiveVatAmount:N0})";
+                var approx = HasForeignLines ? "≈ " : string.Empty;
+                return $"(Base: {approx}{cur} {BaseAmount:N0} + VAT: {cur} {EffectiveVatAmount:N0})";
             }
         }
 
@@ -454,6 +450,13 @@ namespace Procure.Models
             OnPropertyChanged(nameof(FormattedDiscount));
             OnPropertyChanged(nameof(FormattedVatAmount));
             OnPropertyChanged(nameof(FinancialBreakdownSummary));
+            OnPropertyChanged(nameof(ReverseChargeVatAmount));
+            OnPropertyChanged(nameof(IsMixed));
+            OnPropertyChanged(nameof(HasForeignLines));
+            OnPropertyChanged(nameof(PayText));
+            OnPropertyChanged(nameof(VatBadgeText));
+            OnPropertyChanged(nameof(HasVatBreakdown));
+            OnPropertyChanged(nameof(FormattedVatBreakdownInline));
             OnPropertyChanged(nameof(HasFreight));
             OnPropertyChanged(nameof(HasOtherCharges));
             OnPropertyChanged(nameof(HasDiscount));

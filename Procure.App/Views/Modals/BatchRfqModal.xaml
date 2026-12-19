@@ -80,10 +80,11 @@
                             <Grid ColumnSpacing="10">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="110" />
-                                    <ColumnDefinition Width="160" />
-                                    <ColumnDefinition Width="120" />
-                                    <ColumnDefinition Width="160" />
-                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="150" />
+                                    <ColumnDefinition Width="110" />
+                                    <ColumnDefinition Width="150" />
+                                    <ColumnDefinition Width="*" MinWidth="120" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="4">
                                     <TextBlock Text="Currency" Style="{StaticResource Lbl}" />
@@ -104,6 +105,28 @@
                                 <StackPanel Grid.Column="4" Spacing="4">
                                     <TextBlock Text="Warranty" Style="{StaticResource Lbl}" />
                                     <TextBox Text="{Binding BatchRfqWarranty, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="e.g. 12 Months" />
+                                </StackPanel>
+                                <!-- Beside Warranty, one row per currency the lines and charges use, stacked downward. -->
+                                <StackPanel Grid.Column="5" Spacing="4" Visibility="{Binding HasBatchRfqRates, Converter={StaticResource BoolVis}}">
+                                    <TextBlock Text="Exchange rates" Style="{StaticResource Lbl}" />
+                                    <ItemsControl ItemsSource="{Binding BatchRfqRates}" IsTabStop="False">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Spacing="4" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="models:QuoteRateRow">
+                                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                                    <TextBlock Style="{StaticResource AppText}" Text="{x:Bind Label}" VerticalAlignment="Center" FontSize="12.5" />
+                                                    <TextBox Width="96" TextAlignment="Right" PlaceholderText="rate"
+                                                             Text="{x:Bind Rate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}}"
+                                                             AutomationProperties.Name="{x:Bind Label}" />
+                                                    <TextBlock Style="{StaticResource AppText}" Text="{x:Bind MainCurrency, Mode=OneWay}" VerticalAlignment="Center" FontSize="12.5" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
                                 </StackPanel>
                             </Grid>
                         </StackPanel>
@@ -147,7 +170,8 @@
                                     <ColumnDefinition Width="70" />
                                     <ColumnDefinition Width="85" />
                                     <ColumnDefinition Width="80" />
-                                    <ColumnDefinition Width="90" />
+                                    <ColumnDefinition Width="82" />
+                                    <ColumnDefinition Width="106" />
                                     <ColumnDefinition Width="85" />
                                 </Grid.ColumnDefinitions>
                                 <!-- Sl No. across the combined PRs: what the line becomes in Copy for email. -->
@@ -159,9 +183,10 @@
                                 <TextBlock Grid.Column="2" Text="ITEM" />
                                 <TextBlock Grid.Column="3" Text="QTY" HorizontalAlignment="Right" />
                                 <TextBlock Grid.Column="4" Text="UNIT RATE" HorizontalAlignment="Right" />
-                                <TextBlock Grid.Column="5" Text="DISCOUNT" HorizontalAlignment="Right" />
-                                <TextBlock Grid.Column="6" Text="LINE TOTAL" HorizontalAlignment="Right" />
-                                <TextBlock Grid.Column="7" Text="LAST PRICE" HorizontalAlignment="Right" />
+                                <TextBlock Grid.Column="5" Text="CUR · VAT" />
+                                <TextBlock Grid.Column="6" Text="DISCOUNT" HorizontalAlignment="Right" />
+                                <TextBlock Grid.Column="7" Text="LINE TOTAL" HorizontalAlignment="Right" />
+                                <TextBlock Grid.Column="8" Text="LAST PRICE" HorizontalAlignment="Right" />
                             </Grid>
                             <ItemsControl ItemsSource="{Binding BatchEditingRfqItems}">
                                 <ItemsControl.ItemTemplate>
@@ -174,7 +199,8 @@
                                                 <ColumnDefinition Width="70" />
                                                 <ColumnDefinition Width="85" />
                                                 <ColumnDefinition Width="80" />
-                                                <ColumnDefinition Width="90" />
+                                                <ColumnDefinition Width="82" />
+                                                <ColumnDefinition Width="106" />
                                                 <ColumnDefinition Width="85" />
                                             </Grid.ColumnDefinitions>
                                             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
@@ -195,11 +221,25 @@
                                             <TextBox Grid.Column="4" Text="{x:Bind QuotedUnitPriceText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="0.00 or note"
                                                      FontSize="12" TextAlignment="Right" IsEnabled="{x:Bind IsQuoted, Mode=OneWay}" VerticalAlignment="Center"
                                                      ToolTipService.ToolTip="A price, or what the vendor said instead - e.g. Regret" />
-                                            <TextBox Grid.Column="5" Text="{x:Bind Discount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}}" PlaceholderText="0.00" platform:MoneyBox.PercentOf="{x:Bind QuotedUnitPrice, Mode=OneWay}"
+                                            <DropDownButton Grid.Column="5" Height="32" VerticalAlignment="Center" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"
+                                                            Padding="8,0,6,0" FontSize="11.5" IsEnabled="{x:Bind IsQuoted, Mode=OneWay}"
+                                                            AutomationProperties.Name="Line currency and VAT"
+                                                            ToolTipService.ToolTip="This line's currency and VAT, when they differ from the quote's">
+                                                <Grid>
+                                                    <TextBlock Text="{x:Bind TagText, Mode=OneWay}" Visibility="{x:Bind HasOverride, Mode=OneWay}"
+                                                               Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="As quote" Visibility="{x:Bind HasOverride, Mode=OneWay, Converter={StaticResource BoolVis}, ConverterParameter=invert}"
+                                                               Foreground="{ThemeResource AppTextTertiary}" />
+                                                </Grid>
+                                                <DropDownButton.Flyout>
+                                                    <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="LineTaxMenu_Opening" />
+                                                </DropDownButton.Flyout>
+                                            </DropDownButton>
+                                            <TextBox Grid.Column="6" Text="{x:Bind Discount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}}" PlaceholderText="0.00" platform:MoneyBox.PercentOf="{x:Bind QuotedUnitPrice, Mode=OneWay}"
                                                      FontSize="12" TextAlignment="Right" IsEnabled="{x:Bind IsQuoted, Mode=OneWay}" VerticalAlignment="Center" />
-                                            <TextBlock Style="{StaticResource AppText}" Grid.Column="6" Text="{x:Bind FormattedLineTotal, Mode=OneWay}" FontSize="12" FontWeight="SemiBold"
+                                            <TextBlock Style="{StaticResource AppText}" Grid.Column="7" Text="{x:Bind FormattedLineTotal, Mode=OneWay}" FontSize="12" FontWeight="SemiBold"
                                                        HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{ThemeResource AppTextPrimary}" />
-                                            <StackPanel Grid.Column="7" VerticalAlignment="Center">
+                                            <StackPanel Grid.Column="8" VerticalAlignment="Center">
                                                 <TextBox Text="{x:Bind LastPriceText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="0.00 or 0.00 usd" FontSize="12" TextAlignment="Right"
                                                          IsEnabled="{x:Bind IsQuoted, Mode=OneWay}"
                                                          ToolTipService.ToolTip="A currency typed with the number - e.g. 86.75 usd - is kept; otherwise the row keeps its last currency" />
@@ -230,16 +270,73 @@
                                     <TextBox Text="{Binding BatchRfqQuoteAmount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" PlaceholderText="0.00" FontSize="13" FontWeight="SemiBold" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="1" Spacing="4">
-                                    <TextBlock Style="{StaticResource AppText}" Text="Freight" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
-                                    <TextBox Text="{Binding BatchRfqFreight, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" PlaceholderText="0.00" />
+                                    <TextBlock Style="{StaticResource AppText}" Text="{Binding BatchRfqFreightTag.Label}" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Text="{Binding BatchRfqFreight, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" PlaceholderText="0.00" />
+                                        <DropDownButton Grid.Column="1" Width="88" Height="32" HorizontalContentAlignment="Left" Padding="8,0,6,0" FontSize="11.5"
+                                                        Tag="{Binding BatchRfqFreightTag}" AutomationProperties.Name="Freight currency and VAT"
+                                                        ToolTipService.ToolTip="Its own currency and VAT, when they differ from the quote's">
+                                            <Grid>
+                                                <TextBlock Text="{Binding BatchRfqFreightTag.TagText}" Visibility="{Binding BatchRfqFreightTag.HasOverride, Converter={StaticResource BoolVis}}"
+                                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="As quote" Visibility="{Binding BatchRfqFreightTag.HasOverride, Converter={StaticResource BoolVis}, ConverterParameter=invert}"
+                                                           Foreground="{ThemeResource AppTextTertiary}" />
+                                            </Grid>
+                                            <DropDownButton.Flyout>
+                                                <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="ChargeTaxMenu_Opening" />
+                                            </DropDownButton.Flyout>
+                                        </DropDownButton>
+                                    </Grid>
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" Spacing="4">
-                                    <TextBlock Style="{StaticResource AppText}" Text="Other Charges" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
-                                    <TextBox Text="{Binding BatchRfqOtherCharges, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" PlaceholderText="0.00" />
+                                    <TextBlock Style="{StaticResource AppText}" Text="{Binding BatchRfqOtherTag.Label}" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Text="{Binding BatchRfqOtherCharges, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" PlaceholderText="0.00" />
+                                        <DropDownButton Grid.Column="1" Width="88" Height="32" HorizontalContentAlignment="Left" Padding="8,0,6,0" FontSize="11.5"
+                                                        Tag="{Binding BatchRfqOtherTag}" AutomationProperties.Name="Other charges currency and VAT"
+                                                        ToolTipService.ToolTip="Its own currency and VAT, when they differ from the quote's">
+                                            <Grid>
+                                                <TextBlock Text="{Binding BatchRfqOtherTag.TagText}" Visibility="{Binding BatchRfqOtherTag.HasOverride, Converter={StaticResource BoolVis}}"
+                                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="As quote" Visibility="{Binding BatchRfqOtherTag.HasOverride, Converter={StaticResource BoolVis}, ConverterParameter=invert}"
+                                                           Foreground="{ThemeResource AppTextTertiary}" />
+                                            </Grid>
+                                            <DropDownButton.Flyout>
+                                                <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="ChargeTaxMenu_Opening" />
+                                            </DropDownButton.Flyout>
+                                        </DropDownButton>
+                                    </Grid>
                                 </StackPanel>
                                 <StackPanel Grid.Column="3" Spacing="4">
-                                    <TextBlock Style="{StaticResource AppText}" Text="Total Discount" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
-                                    <TextBox Text="{Binding BatchRfqDiscount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" platform:MoneyBox.PercentOf="{Binding CalculatedBatchRfqBaseTotal}" PlaceholderText="0.00" />
+                                    <TextBlock Style="{StaticResource AppText}" Text="{Binding BatchRfqDiscountTag.Label}" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Text="{Binding BatchRfqDiscount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}, ConverterParameter=decimal?}" platform:MoneyBox.PercentOf="{Binding BatchRfqDiscountPercentBase}" PlaceholderText="0.00" />
+                                        <DropDownButton Grid.Column="1" Width="88" Height="32" HorizontalContentAlignment="Left" Padding="8,0,6,0" FontSize="11.5"
+                                                        Tag="{Binding BatchRfqDiscountTag}" AutomationProperties.Name="Total discount currency and VAT"
+                                                        ToolTipService.ToolTip="Its own currency and VAT, when they differ from the quote's">
+                                            <Grid>
+                                                <TextBlock Text="{Binding BatchRfqDiscountTag.TagText}" Visibility="{Binding BatchRfqDiscountTag.HasOverride, Converter={StaticResource BoolVis}}"
+                                                           Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                                <TextBlock Text="As quote" Visibility="{Binding BatchRfqDiscountTag.HasOverride, Converter={StaticResource BoolVis}, ConverterParameter=invert}"
+                                                           Foreground="{ThemeResource AppTextTertiary}" />
+                                            </Grid>
+                                            <DropDownButton.Flyout>
+                                                <MenuFlyout Placement="BottomEdgeAlignedLeft" Opening="ChargeTaxMenu_Opening" />
+                                            </DropDownButton.Flyout>
+                                        </DropDownButton>
+                                    </Grid>
                                 </StackPanel>
                                 <StackPanel Grid.Column="4" Spacing="4">
                                     <TextBlock Style="{StaticResource AppText}" Text="VAT Applicable" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
@@ -256,8 +353,12 @@
                                     <StackPanel Spacing="2">
                                         <TextBlock Style="{StaticResource AppText}" Text="Total Landed Cost (Base + Freight + Other - Discount + VAT)" FontSize="11" Foreground="{ThemeResource AppTextSecondary}" />
                                         <TextBlock Style="{StaticResource AppText}" Text="{Binding FormattedCalculatedBatchRfqGrandTotal}" FontSize="16" FontWeight="SemiBold" Foreground="{ThemeResource AppTextPrimary}" />
+                                        <TextBlock Style="{StaticResource AppText}" Text="{Binding BatchRfqPay}" FontSize="11.5" Foreground="{ThemeResource AppTextSecondary}"
+                                                   Visibility="{Binding HasBatchRfqPay, Converter={StaticResource BoolVis}}" />
+                                        <TextBlock Style="{StaticResource AppText}" Text="{Binding BatchRfqUnusedDiscount}" FontSize="11.5" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource SystemFillColorCautionBrush}" Visibility="{Binding HasBatchRfqUnusedDiscount, Converter={StaticResource BoolVis}}" />
                                     </StackPanel>
-                                    <TextBlock Style="{StaticResource AppText}" Grid.Column="1" Text="{Binding CalculatedBatchRfqVatAmount, Converter={StaticResource Fmt}, ConverterParameter='VAT: {0:N2}'}"
+                                    <TextBlock Style="{StaticResource AppText}" Grid.Column="1" Text="{Binding BatchRfqVatText}"
                                                FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource AppTextSecondary}" />
                                 </Grid>
                             </Border>
