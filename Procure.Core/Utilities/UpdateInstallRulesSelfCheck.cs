@@ -18,6 +18,7 @@ namespace Procure.Utilities
                 InstallKindDetect();
                 FeedSelection();
                 LegacyRemovalGuard();
+                TestBuildSwitch();
                 Debug.WriteLine("UPDATE INSTALL RULES SELF-CHECKS PASSED");
                 CrashLog.Write("UPDATE INSTALL RULES SELF-CHECKS PASSED");
             }
@@ -76,6 +77,20 @@ namespace Procure.Utilities
                 "a test build with only a feed set keeps the real feed and key");
             Check(UpdateFeed.Url == "https://github.com/naveen-devang/Procure/releases/latest/download/appcast.xml",
                 "the real feed is the latest release's appcast.xml");
+        }
+
+        /// <summary>Only a build made with -p:ProcureTestBuild=true may move its data folder; this build is not one.</summary>
+        private static void TestBuildSwitch()
+        {
+            Func<string, string?> env = n => n == "PROCURE_APPDATA_DIR" ? @"C:\Scratch\appdata" : null;
+            const string local = @"C:\U\AppData\Local";
+            const string real = @"C:\U\AppData\Local\User Name\com.companyname.procure\Data";
+            Check(AppPaths.Resolve(local, env, testBuild: false) == real, "a release build ignores PROCURE_APPDATA_DIR");
+            Check(AppPaths.Resolve(local, env, testBuild: true) == @"C:\Scratch\appdata", "a test build uses PROCURE_APPDATA_DIR");
+            Check(AppPaths.Resolve(local, _ => "", testBuild: true) == real, "an empty PROCURE_APPDATA_DIR is ignored, never the working folder");
+            Check(!BuildFlavor.IsTestBuild, "the everyday build is not a test build");
+            Check(AppPaths.AppData.EndsWith(@"User Name\com.companyname.procure\Data", StringComparison.OrdinalIgnoreCase),
+                "this build's data folder is the real one: " + AppPaths.AppData);
         }
 
         private static void LegacyRemovalGuard()

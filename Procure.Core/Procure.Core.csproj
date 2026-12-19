@@ -16,6 +16,12 @@
     <RootNamespace>Procure</RootNamespace>
   </PropertyGroup>
 
+  <!-- dotnet build/publish -p:ProcureTestBuild=true makes a rehearsal build: its own data folder and
+       install folder, and a local update feed. Never set for a release. -->
+  <PropertyGroup Condition="'$(ProcureTestBuild)' == 'true'">
+    <DefineConstants>$(DefineConstants);PROCURE_TEST_BUILD</DefineConstants>
+  </PropertyGroup>
+
   <ItemGroup>
     <!-- Self-check harness classes stay internal; the app hosts that runs them see them. -->
     <InternalsVisibleTo Include="Procure" />

@@ -12,9 +12,16 @@ namespace Procure;
 /// </summary>
 public static class AppPaths
 {
-    public static string AppData { get; } = Path.Combine(
+    public static string AppData { get; } = Resolve(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "User Name", "com.companyname.procure", "Data");
+        Environment.GetEnvironmentVariable, Utilities.BuildFlavor.IsTestBuild);
+
+    /// <summary>A test build may move the data folder with PROCURE_APPDATA_DIR, so a rehearsal never
+    /// touches the real settings or update state. Every other build ignores it.</summary>
+    internal static string Resolve(string localAppData, Func<string, string?> env, bool testBuild) =>
+        testBuild && env("PROCURE_APPDATA_DIR") is { Length: > 0 } dir
+            ? Path.GetFullPath(dir)
+            : Path.Combine(localAppData, "User Name", "com.companyname.procure", "Data");
 
     static AppPaths() => Directory.CreateDirectory(AppData);
 }
