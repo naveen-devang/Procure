@@ -70,10 +70,13 @@ jobs:
             -BaseUrl "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/" `
             -AppPublicKey $appKey
 
-      - name: Release notes from the commits since the previous tag
+      - name: Release notes (written ones if present, else the commits since the previous tag)
         shell: pwsh
         run: |
           $currentTag = "${{ github.ref_name }}"
+          # People read these in What's New and in Settings: a written docs/release-notes/<tag>.md wins.
+          $written = "docs/release-notes/$currentTag.md"
+          if (Test-Path $written) { Copy-Item $written notes.md; Get-Content notes.md; exit 0 }
           $prevTag = git describe --tags --abbrev=0 "$currentTag~1" 2>$null
           if ($LASTEXITCODE -ne 0 -or -not $prevTag) {
             git log --pretty=format:"- %s" | Out-File -FilePath notes.md -Encoding utf8
