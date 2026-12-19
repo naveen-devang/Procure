@@ -106,17 +106,16 @@ public static class LegacyInstallCleanup
     private static bool RunsFrom(string root)
     {
         var prefix = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+        var found = false;
         foreach (var p in Process.GetProcessesByName("Procure").Concat(Process.GetProcessesByName("Update")))
         {
-            using (p)
+            try
             {
-                try
-                {
-                    if (p.MainModule?.FileName is { } exe && exe.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return true;
-                }
-                catch { /* not ours to read */ }
+                if (!found && p.MainModule?.FileName is { } exe && exe.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) found = true;
             }
+            catch { /* not ours to read */ }
+            finally { p.Dispose(); }   // every handle, not just the ones looked at before a match
         }
-        return false;
+        return found;
     }
 }

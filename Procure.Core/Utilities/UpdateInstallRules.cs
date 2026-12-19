@@ -57,6 +57,22 @@ namespace Procure.Utilities
         public static bool LegacyCopyPresent(Func<string, bool> fileExists, string legacyRoot) =>
             fileExists(Path.Combine(legacyRoot, "Update.exe")) && fileExists(Path.Combine(legacyRoot, "current", "Procure.exe"));
 
+        /// <summary>What Setup passes to the copy it starts once it has finished.</summary>
+        public const string AfterSetupArg = "--after-setup";
+
+        /// <summary>While Setup (or the uninstaller) is running, a copy started from a shortcut must not run on
+        /// files that are being replaced: it leaves. The copy Setup itself starts at the end is let through.</summary>
+        public static bool StandDownForSetup(bool setupRunning, string[] args) =>
+            setupRunning && Array.FindIndex(args, a => string.Equals(a, AfterSetupArg, StringComparison.OrdinalIgnoreCase)) < 0;
+
+        /// <summary>NetSparkle hands each update to a &lt;guid&gt;.cmd it writes in %TEMP% and never deletes. One is
+        /// ours only if it is named that way and runs an installer from our download folder as an update.</summary>
+        public static bool IsLeftoverInstallHelper(string fileName, string content, string downloadsDir) =>
+            string.Equals(Path.GetExtension(fileName), ".cmd", StringComparison.OrdinalIgnoreCase)
+            && Guid.TryParseExact(Path.GetFileNameWithoutExtension(fileName), "D", out _)
+            && content.Contains("/PROCUREUPDATE=1", StringComparison.OrdinalIgnoreCase)
+            && content.Contains(Norm(downloadsDir) + "\\", StringComparison.OrdinalIgnoreCase);
+
         private static bool Inside(string path, string root)
         {
             var p = Norm(path);

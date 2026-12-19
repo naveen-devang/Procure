@@ -19,6 +19,8 @@ namespace Procure.Utilities
                 FeedSelection();
                 LegacyRemovalGuard();
                 TestBuildSwitch();
+                SetupStandDown();
+                LeftoverHelpers();
                 Debug.WriteLine("UPDATE INSTALL RULES SELF-CHECKS PASSED");
                 CrashLog.Write("UPDATE INSTALL RULES SELF-CHECKS PASSED");
             }
@@ -95,6 +97,30 @@ namespace Procure.Utilities
             Check(!BuildFlavor.IsTestBuild, "the everyday build is not a test build");
             Check(AppPaths.AppData.EndsWith(@"User Name\com.companyname.procure\Data", StringComparison.OrdinalIgnoreCase),
                 "this build's data folder is the real one: " + AppPaths.AppData);
+        }
+
+        private static void SetupStandDown()
+        {
+            Check(UpdateInstallRules.StandDownForSetup(true, new[] { @"C:\P\Procure.exe" }), "a shortcut start while Setup runs leaves");
+            Check(!UpdateInstallRules.StandDownForSetup(true, new[] { @"C:\P\Procure.exe", "--after-setup" }), "the copy Setup starts is let through");
+            Check(!UpdateInstallRules.StandDownForSetup(true, new[] { @"C:\P\Procure.exe", "--AFTER-SETUP" }), "the flag's case does not matter");
+            Check(!UpdateInstallRules.StandDownForSetup(false, new[] { @"C:\P\Procure.exe" }), "no Setup: every start opens");
+            Check(UpdateInstallRules.StandDownForSetup(true, new[] { @"C:\P\Procure.exe", "--after-setupX" }), "only the exact flag counts");
+        }
+
+        private static void LeftoverHelpers()
+        {
+            const string dl = @"C:\U\AppData\Local\Temp\Procure-updates";
+            const string ours = "@echo off\r\n\"C:\\U\\AppData\\Local\\Temp\\Procure-updates\\Procure-2.7.1-win-x64-Setup.exe\" /SILENT /SP- /NORESTART /PROCUREUPDATE=1\r\n";
+            const string guid = "8adc63de-1136-4bc5-8276-fecd9a8d8178.cmd";
+            Check(UpdateInstallRules.IsLeftoverInstallHelper(guid, ours, dl), "our update helper is a leftover to delete");
+            Check(UpdateInstallRules.IsLeftoverInstallHelper(guid.ToUpperInvariant(), ours, dl + "\\"), "case and a trailing slash do not matter");
+            Check(!UpdateInstallRules.IsLeftoverInstallHelper("build.cmd", ours, dl), "a .cmd not named by a GUID is someone else's");
+            Check(!UpdateInstallRules.IsLeftoverInstallHelper("8adc63de-1136-4bc5-8276-fecd9a8d8178.bat", ours, dl), "only .cmd");
+            Check(!UpdateInstallRules.IsLeftoverInstallHelper(guid, ours.Replace(" /PROCUREUPDATE=1", ""), dl), "a helper that is not a Procure update is left");
+            Check(!UpdateInstallRules.IsLeftoverInstallHelper(guid, ours, @"C:\U\AppData\Local\Temp\ProcureTest-updates"),
+                "the test build's helpers are not the real build's, and back");
+            Check(!UpdateInstallRules.IsLeftoverInstallHelper(guid, ours, @"C:\U\AppData\Local\Temp\Procure"), "a shared name prefix is not our folder");
         }
 
         private static void LegacyRemovalGuard()

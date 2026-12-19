@@ -66,6 +66,34 @@ public sealed class UpdateService : IUpdateService
         _download.Changed += (_, _) => RaiseState();
     }
 
+    private static string DownloadsDir =>
+        Path.Combine(Path.GetTempPath(), BuildFlavor.IsTestBuild ? "ProcureTest-updates" : "Procure-updates");
+
+    /// <summary>Deletes the helper scripts NetSparkle left in %TEMP% from earlier updates (it never deletes its
+    /// own). Only ours (UpdateInstallRules.IsLeftoverInstallHelper), and only once they are a few minutes old,
+    /// so the one that started this copy has long finished.</summary>
+    public static void CleanUpLeftoverHelpers()
+    {
+        try
+        {
+            var downloads = DownloadsDir;
+            var cutoff = DateTime.UtcNow.AddMinutes(-5);
+            foreach (var file in Directory.EnumerateFiles(Path.GetTempPath(), "*.cmd"))
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.Length > 16_384 || info.LastWriteTimeUtc > cutoff) continue;
+                    if (!UpdateInstallRules.IsLeftoverInstallHelper(info.Name, File.ReadAllText(file), downloads)) continue;
+                    File.Delete(file);
+                    CrashLog.Write($"UPDATE: removed a leftover update helper {info.Name}");
+                }
+                catch { /* in use or gone; the next pass tries again */ }
+            }
+        }
+        catch { /* never worth disturbing the app */ }
+    }
+
     private SparkleUpdater Sparkle()
     {
         if (_sparkle is not null) return _sparkle;
@@ -76,7 +104,7 @@ public sealed class UpdateService : IUpdateService
             throw new InvalidOperationException("This copy of Procure has no update key, so it cannot check for updates.");
 
         var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Procure.exe");
-        var downloads = Path.Combine(Path.GetTempPath(), BuildFlavor.IsTestBuild ? "ProcureTest-updates" : "Procure-updates");
+        var downloads = DownloadsDir;
         Directory.CreateDirectory(downloads);
 
         var sparkle = new SparkleUpdater(feed,
@@ -255,9 +283,18 @@ public sealed class UpdateService : IUpdateService
 
     public async Task<bool> InstallAsync()
     {
-        if (_pendingItem is not { } item || _sparkle is not { } sparkle || _downloadedPath is not { } installerPath || !File.Exists(installerPath))
+        if (_pendingItem is not { } item || _sparkle is not { } sparkle || _downloadedPath is not { } installerPath)
         {
             _logger?.LogError("InstallAsync called with nothing downloaded.");
+            return false;
+        }
+        if (!File.Exists(installerPath))
+        {
+            // Cleared from %TEMP% since it downloaded (Disk Clean-up, say). Forget it, so Settings offers the
+            // download again instead of an "Install" that can never work.
+            CrashLog.Write("UPDATE INSTALL NOT STARTED: the downloaded installer is gone");
+            _downloadedPath = null;
+            _download.Reset();
             return false;
         }
 

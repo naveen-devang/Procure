@@ -168,11 +168,14 @@ public sealed partial class SettingsPage : Page
             Vm.RemoveCurrencyRateCommand.Execute(row);
     }
 
-    // The update is downloaded; the window over the whole app is where it gets installed, because
-    // it is the only place that can say "this closes now" before the app closes.
-    private void OpenUpdateWindow_Click(object sender, RoutedEventArgs e)
+    // The update is downloaded: install it. The app closes the normal way and the installer shows its own
+    // progress; on a failure the main window says why.
+    private async void InstallUpdate_Click(object sender, RoutedEventArgs e)
     {
-        if (App.Services.GetRequiredService<Procure.App.Platform.ShellContext>().Window is MainWindow main)
-            main.ShowUpdateDialog();
+        if (App.Services.GetRequiredService<Procure.App.Platform.ShellContext>().Window is not MainWindow main) return;
+        var button = sender as Button;
+        if (button is not null) { button.IsEnabled = false; button.Content = "Installing..."; }
+        if (await main.InstallUpdateNowAsync()) return;
+        if (button is not null) { button.IsEnabled = true; button.Content = "Install and restart"; }
     }
 }

@@ -522,8 +522,7 @@ namespace Procure.PageModels
             if (UpdateInfo == null) return;
 
             // Already downloaded, or downloading (the startup auto-download): nothing to start. The page
-            // follows the shared state, and "Install and restart" opens the update window, which says the
-            // app is about to close before it does.
+            // follows the shared state, and "Install and restart" hands over to the installer.
             if (_updateService.DownloadStatus is UpdateDownloadStatus.Done or UpdateDownloadStatus.Running) return;
 
             if (string.IsNullOrWhiteSpace(UpdateInfo.DownloadUrl))

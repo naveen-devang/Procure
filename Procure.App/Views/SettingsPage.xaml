@@ -57,6 +57,14 @@
                        Foreground="{ThemeResource AppTextPrimary}" />
             <TextBlock Text="Appearance, navigation, procurement defaults, custom columns, updates, storage, and keyboard shortcuts."
                        FontSize="12.5" Foreground="{ThemeResource AppTextSecondary}" />
+            <!-- After the move to the new installer, if the old copy could not be removed. Up here so it shows
+                 on every section; the sidebar badges Settings while it stands. -->
+            <InfoBar x:Name="OldCopyNotice" Severity="Warning" IsClosable="False" Margin="0,10,0,0"
+                     Title="The old copy of Procure could not be removed.">
+                <InfoBar.ActionButton>
+                    <Button Content="Try again" Click="RetryOldCopyRemoval_Click" />
+                </InfoBar.ActionButton>
+            </InfoBar>
         </StackPanel>
 
         <!-- category rail -->
@@ -523,13 +531,6 @@
                         </Grid>
                         <CheckBox Content="Automatically check for new releases when app starts"
                                   IsChecked="{Binding AutoCheckUpdates, Mode=TwoWay}" />
-                        <!-- After the move to the new installer, if the old copy could not be removed. -->
-                        <InfoBar x:Name="OldCopyNotice" Severity="Warning" IsClosable="False"
-                                 Title="The old copy of Procure could not be removed.">
-                            <InfoBar.ActionButton>
-                                <Button Content="Try again" Click="RetryOldCopyRemoval_Click" />
-                            </InfoBar.ActionButton>
-                        </InfoBar>
                         <!-- Once the download is finished the card below says the same thing and
                              carries the button, so this line stands down rather than repeating it. -->
                         <StackPanel Visibility="{Binding IsUpdateDownloaded, Converter={StaticResource BoolVis}, ConverterParameter=invert}">
@@ -548,14 +549,13 @@
                                 <TextBlock Text="{Binding UpdateInfo.ReleaseNotesPlain}" FontSize="12" MaxLines="6" TextTrimming="CharacterEllipsis"
                                            TextWrapping="Wrap" Foreground="{ThemeResource AppTextSecondary}" />
                                 <StackPanel Orientation="Horizontal" Spacing="10">
-                                    <!-- Once the download is done, the update window is where the
-                                         install happens: it says the app is about to close before
-                                         it does. Until then this is the button that starts it. -->
+                                    <!-- Download first; once it is done, Install and restart hands over to the
+                                         installer, which shows its own progress and reopens the app. -->
                                     <Button Content="Download &amp; Install" Style="{StaticResource AccentButtonStyle}"
                                             Command="{Binding DownloadAndInstallUpdateCommand}"
                                             Visibility="{Binding IsUpdateDownloaded, Converter={StaticResource BoolVis}, ConverterParameter=invert}" />
                                     <Button Content="Install and restart" Style="{StaticResource AccentButtonStyle}"
-                                            Click="OpenUpdateWindow_Click"
+                                            Click="InstallUpdate_Click"
                                             Visibility="{Binding IsUpdateDownloaded, Converter={StaticResource BoolVis}}" />
                                     <Button Content="View Release on GitHub" Command="{Binding OpenReleasePageCommand}" />
                                 </StackPanel>

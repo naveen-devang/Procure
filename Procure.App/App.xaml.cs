@@ -15,6 +15,9 @@ namespace Procure.App;
 
 public partial class App : Application
 {
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int MessageBoxW(IntPtr owner, string text, string caption, uint type);
+
     public static IServiceProvider Services { get; private set; } = null!;
     public static DispatcherQueue UiQueue { get; private set; } = null!;
 
@@ -36,8 +39,21 @@ public partial class App : Application
 
         // The installer waits while this name exists, so it never replaces files under a running copy.
         // Held, never waited on: a second copy still opens as before.
-        _running = new System.Threading.Mutex(false,
-            Procure.Utilities.BuildFlavor.IsTestBuild ? "RWCMMTracker.Procure.Running.Test" : "RWCMMTracker.Procure.Running");
+        var runningName = Procure.Utilities.BuildFlavor.IsTestBuild ? "RWCMMTracker.Procure.Running.Test" : "RWCMMTracker.Procure.Running";
+        _running = new System.Threading.Mutex(false, runningName);
+        // Setup and the uninstaller hold "<name>.Setup" while they run. A copy started from a shortcut meanwhile
+        // would run on files being replaced, so it says why and leaves. Taken in this order (ours first, then
+        // look for Setup's; Setup does the reverse) one of the two always sees the other.
+        var setupRunning = System.Threading.Mutex.TryOpenExisting(runningName + ".Setup", out var setupMutex);
+        setupMutex?.Dispose();
+        if (Procure.Utilities.UpdateInstallRules.StandDownForSetup(setupRunning, Environment.GetCommandLineArgs()))
+        {
+            _running.Dispose();
+            var name = Procure.Utilities.BuildFlavor.IsTestBuild ? "RWC MM Tracker (Test)" : "RWC MM Tracker";
+            MessageBoxW(IntPtr.Zero, $"{name} is being installed, updated or removed right now.\n\nWait for Setup to finish, then open it again.",
+                name, 0x40 /* MB_ICONINFORMATION */);
+            Environment.Exit(0);
+        }
 
         InitializeComponent();
         UiQueue = DispatcherQueue.GetForCurrentThread();

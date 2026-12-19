@@ -72,8 +72,6 @@ jobs:
             -p Procure.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\publish `
             --packTitle "RWC MM Tracker" `
             --icon Procure.App\Assets\appicon.ico `
-            --splashImage Procure.App\Assets\splash.gif `
-            --splashProgressColor "#005FB8" `
             --releaseNotes notes.md
 
       - name: Upload to GitHub Releases

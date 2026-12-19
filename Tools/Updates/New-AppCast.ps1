@@ -23,6 +23,13 @@ if ($env:SPARKLE_PUBLIC_KEY.Trim() -ne $AppPublicKey.Trim()) { throw "SPARKLE_PU
 if (-not $BaseUrl.EndsWith('/')) { throw 'BaseUrl must end with /.' }
 $Installer = (Resolve-Path $Installer).Path
 
+# The generator makes an empty %LOCALAPPDATA%\netsparkle on every run; take it away again if it was not there before.
+$nsDir = Join-Path $env:LOCALAPPDATA 'netsparkle'
+$nsWasThere = Test-Path $nsDir
+function Remove-GeneratorFolder {
+    if (-not $nsWasThere -and (Test-Path $nsDir) -and -not (Get-ChildItem $nsDir -Force)) { Remove-Item $nsDir -Force }
+}
+
 # The generator lists every installer in a folder; give it a folder holding just this one.
 $stage = Join-Path ([IO.Path]::GetTempPath()) "appcast-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -36,6 +43,7 @@ try {
 }
 finally {
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+    Remove-GeneratorFolder
 }
 
 $appcast = Join-Path $OutDir 'appcast.xml'
@@ -57,7 +65,9 @@ if (-not $sig) { throw 'The installer has no signature in appcast.xml.' }
 # Check both signatures with the public key alone, the way the app will.
 function Test-Signature([string]$File, [string]$Signature) {
     $out = & $Generator --verify $File --signature $Signature 2>&1 | Out-String
-    return ($LASTEXITCODE -eq 0 -and $out -match 'valid' -and $out -notmatch 'not valid|invalid')
+    $code = $LASTEXITCODE
+    Remove-GeneratorFolder
+    return ($code -eq 0 -and $out -match 'valid' -and $out -notmatch 'not valid|invalid')
 }
 if (-not (Test-Signature $Installer $sig)) { throw 'The installer signature in appcast.xml does not verify.' }
 if (-not (Test-Signature $appcast ((Get-Content $appcastSig -Raw).Trim()))) { throw 'appcast.xml.signature does not verify.' }

@@ -41,7 +41,10 @@ if (-not $gen) {
 New-Item -ItemType Directory -Force -Path $KeyDir | Out-Null
 # Keys already in these variables would be reported instead of new ones being made.
 Remove-Item Env:SPARKLE_PRIVATE_KEY, Env:SPARKLE_PUBLIC_KEY -ErrorAction SilentlyContinue
+$nsDir = Join-Path $env:LOCALAPPDATA 'netsparkle'   # the tool makes this, empty, on every run
+$nsWasThere = Test-Path $nsDir
 & $gen --generate-keys --key-path $KeyDir | Out-Null   # its output is not shown: keep the private key off the screen
+if (-not $nsWasThere -and (Test-Path $nsDir) -and -not (Get-ChildItem $nsDir -Force)) { Remove-Item $nsDir -Force }
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $priv) -or -not (Test-Path $pub)) { throw 'Making the key failed.' }
 $publicKey = (Get-Content $pub -Raw).Trim()
 

@@ -57,9 +57,10 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ; Procure's own mutex decides when files may change; Windows' Restart Manager is not asked to close it.
+; "<mutex>.Setup" is taken in [Code] (InitializeSetup / InitializeUninstall), not with SetupMutex: Inno takes
+; that one only after InitializeSetup, too late for a copy opened while Setup is asking.
 CloseApplications=no
 RestartApplications=no
-SetupMutex={#MutexName}.Setup
 
 [Tasks]
 ; Checked by default, so the move from the old installer keeps a desktop shortcut (it replaces the old one).
@@ -78,8 +79,9 @@ Name: "{userprograms}\{#DisplayName}"; Filename: "{app}\Procure.exe"; WorkingDir
 Name: "{userdesktop}\{#DisplayName}"; Filename: "{app}\Procure.exe"; WorkingDir: "{localappdata}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Procure.exe"; WorkingDir: "{localappdata}"; Flags: nowait; Check: IsUpdate
-Filename: "{app}\Procure.exe"; WorkingDir: "{localappdata}"; Description: "{cm:LaunchProgram,{#DisplayName}}"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
+; --after-setup: Setup still holds its mutex here, and a copy started without the flag would leave (App.xaml.cs).
+Filename: "{app}\Procure.exe"; Parameters: "--after-setup"; WorkingDir: "{localappdata}"; Flags: nowait; Check: IsUpdate
+Filename: "{app}\Procure.exe"; Parameters: "--after-setup"; WorkingDir: "{localappdata}"; Description: "{cm:LaunchProgram,{#DisplayName}}"; Flags: nowait postinstall skipifsilent; Check: not IsUpdate
 
 [Code]
 function IsUpdate: Boolean;
@@ -94,27 +96,31 @@ begin
 end;
 
 { Waits for every running copy of Procure to close. An update waits up to a minute (the app is closing);
-  after that, or straight away when someone runs Setup by hand, it asks. Nothing is changed until then. }
-function ProcureClosed: Boolean;
+  after that, or straight away when someone runs Setup or the uninstaller by hand, it asks. Nothing is
+  changed until then. Uninstalling shows its own message box (SuppressibleMsgBox is Setup-only). }
+function ProcureClosed(Uninstalling: Boolean): Boolean;
 var
   Tries: Integer;
+  Text: String;
 begin
   Tries := 0;
-  if IsUpdate then
+  if (not Uninstalling) and IsUpdate then
     while CheckForMutexes('{#MutexName}') and (Tries < 120) do
     begin
       Sleep(500);
       Tries := Tries + 1;
     end;
+  Text := '{#DisplayName} is still open. Close every {#DisplayName} window, then click Retry.' + #13#10#13#10 +
+    'Nothing has been changed yet.';
   while CheckForMutexes('{#MutexName}') do
   begin
     Log('Procure is still running.');
-    if SuppressibleMsgBox('{#DisplayName} is still open. Close every {#DisplayName} window, then click Retry.' + #13#10#13#10 +
-        'Nothing has been changed yet.', mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
-    begin
-      Result := False;
+    if Uninstalling then
+      Result := MsgBox(Text, mbError, MB_RETRYCANCEL) = IDRETRY
+    else
+      Result := SuppressibleMsgBox(Text, mbError, MB_RETRYCANCEL, IDCANCEL) = IDRETRY;
+    if not Result then
       exit;
-    end;
   end;
   Result := True;
 end;
@@ -138,9 +144,51 @@ begin
   end;
 end;
 
+{ Setup and the uninstaller hold "<mutex>.Setup" while they run, so a copy opened meanwhile explains and
+  leaves (App.xaml.cs), and two of them never run at once. }
+function OnlySetupRunning(Uninstalling: Boolean): Boolean;
+var
+  Text: String;
+begin
+  Result := not CheckForMutexes('{#MutexName}.Setup');
+  if Result then
+  begin
+    CreateMutex('{#MutexName}.Setup');
+    exit;
+  end;
+  Text := 'Setup for {#DisplayName} is already running. Let it finish, then try again.';
+  Log(Text);
+  if Uninstalling then
+    MsgBox(Text, mbError, MB_OK)
+  else
+    SuppressibleMsgBox(Text, mbError, MB_OK, IDOK);
+end;
+
 function InitializeSetup: Boolean;
 begin
-  Result := NotADowngrade and ProcureClosed;
+  Result := OnlySetupRunning(False) and NotADowngrade and ProcureClosed(False);
+end;
+
+{ The uninstaller removes nothing while a copy is open. }
+function InitializeUninstall: Boolean;
+begin
+  Result := OnlySetupRunning(True) and ProcureClosed(True);
+end;
+
+{ The install folder is removed at the end, but Windows can still hold it for a moment (error 145), which
+  left an empty folder behind. A hidden command waits a few seconds and removes it if, and only if, it is
+  empty: rmdir without /s never deletes anything inside. }
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Dir: String;
+  Code: Integer;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    exit;
+  Dir := ExpandConstant('{localappdata}\Programs\{#InstallFolder}');
+  if DirExists(Dir) and not RemoveDir(Dir) then
+    Exec(ExpandConstant('{cmd}'), '/c ping -n 6 127.0.0.1 >nul & rmdir "' + Dir + '"', ExpandConstant('{sys}'),
+      SW_HIDE, ewNoWait, Code);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
