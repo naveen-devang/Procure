@@ -23,7 +23,7 @@ $iscc = & (Join-Path $PSScriptRoot 'Get-Inno.ps1') -Dir $InnoDir
 $defines = @("/DAppVersion=$Version", "/DPublishDir=$PublishDir", "/DOutDir=$OutDir")
 if ($Test) { $defines += '/DTestBuild=1' }
 
-& $iscc /Qp @defines (Join-Path $PSScriptRoot 'Procure.iss')
+& $iscc /Qp @defines (Join-Path $PSScriptRoot 'Procure.iss') | Out-Host   # keep the compiler's text out of the return value
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE." }
 
 $name = if ($Test) { "ProcureTest-$Version-win-x64-Setup.exe" } else { "Procure-$Version-win-x64-Setup.exe" }

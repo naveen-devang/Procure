@@ -1,14 +1,12 @@
 name: Release
 
-# Push a version tag (e.g. `git tag v2.0.1 && git push origin v2.0.1`) and this handles the rest:
-# publish the WinUI 3 app (Procure.App), pack with Velopack, and upload to GitHub Releases with notes
-# generated from the commits since the last tag.
+# Push a version tag (e.g. `git tag v2.7.1 && git push origin v2.7.1`) and this builds that exact commit,
+# makes the Inno Setup installer, signs it and the update list (appcast.xml) with the Ed25519 key in the
+# SPARKLE_PRIVATE_KEY secret, and publishes the GitHub release. Installed copies read
+# releases/latest/download/appcast.xml, so a pushed tag is a shipped update: tag only what has been tested.
 #
-# Every release is published as a FULL release, so installed apps pick it up on their next check
-# (GithubSource prerelease: false in UpdateService). This was a hand-promoted pre-release through
-# the v2.0.x testing run; since v2.0.9 the app is what colleagues are meant to have, so tagging is
-# the whole act of shipping. To hold one back for testing instead:
-#   vpk upload github ... --pre        (then: gh release edit vX.Y.Z --prerelease=false --latest)
+# The one-time move release (the last one packaged with Velopack) is built by release-move.yml instead.
+# Its tag is written in both files - keep them the same.
 on:
   push:
     tags: ['v*']
@@ -18,16 +16,19 @@ permissions:
 
 jobs:
   release:
+    if: github.ref_name != 'v2.7.0'   # MOVE_TAG - built by release-move.yml
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: main
           fetch-depth: 0 # full history - needed to diff commits since the previous tag
 
-      # No Windows App SDK auto-bump any more: the WinUI app is pinned to the 1.8 line in
-      # Procure.App.csproj (the 2.x package's WinUI part does not restore here). Move it by hand, and
-      # test, when upgrading.
+      - name: Check this is the pushed tag
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($head -ne "${{ github.sha }}") { throw "Checked out $head, but the tag points at ${{ github.sha }}." }
+          if ("${{ github.ref_name }}" -notmatch '^v\d+\.\d+\.\d+$') { throw "Tag must look like v2.7.1." }
 
       - uses: actions/setup-dotnet@v5
         with:
@@ -36,20 +37,40 @@ jobs:
       - name: Publish
         shell: pwsh
         run: |
-          # --self-contained bundles the .NET runtime into the app folder; WindowsAppSDKSelfContained
-          # bundles the WinUI 3 native runtime. Both are required for an install that needs no
-          # prerequisites and no admin rights. A runtime id alone does NOT imply self-contained
-          # since .NET 6 - the flag has to be explicit - and RuntimeIdentifier is the supported
-          # knob (RuntimeIdentifierOverride is internal).
+          # --self-contained bundles the .NET runtime; WindowsAppSDKSelfContained bundles the WinUI 3
+          # runtime. Both are needed for an install with no prerequisites and no admin rights.
           $version = "${{ github.ref_name }}" -replace '^v', ''
           dotnet publish Procure.App/Procure.App.csproj -f net10.0-windows10.0.19041.0 -c Release `
             -p:Version=$version `
             -p:RuntimeIdentifier=win-x64 `
             --self-contained `
             -p:WindowsPackageType=None `
-            -p:WindowsAppSDKSelfContained=true
+            -p:WindowsAppSDKSelfContained=true `
+            -o publish
 
-      - name: Generate release notes from commits since the previous tag
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          $installer = & Tools/Installer/Build-Installer.ps1 -Version $version -PublishDir publish -OutDir dist `
+            -InnoDir "$env:RUNNER_TEMP\inno"
+          "INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Sign the installer and write the update list
+        shell: pwsh
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+          SPARKLE_PUBLIC_KEY: ${{ secrets.SPARKLE_PUBLIC_KEY }}
+        run: |
+          dotnet tool install -g NetSparkleUpdater.Tools.AppCastGenerator --version 2.9.0
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          # The key the installed copies trust is the one in the source; refuse to sign with any other.
+          $appKey = [regex]::Match((Get-Content Procure.Core/Utilities/UpdateInstallRules.cs -Raw), 'PublicKey = "([^"]*)"').Groups[1].Value
+          & Tools/Updates/New-AppCast.ps1 -Version $version -Installer $env:INSTALLER -OutDir dist `
+            -BaseUrl "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/" `
+            -AppPublicKey $appKey
+
+      - name: Release notes from the commits since the previous tag
         shell: pwsh
         run: |
           $currentTag = "${{ github.ref_name }}"
@@ -61,72 +82,11 @@ jobs:
           }
           Get-Content notes.md
 
-      # Pinned to match the Velopack library version in Procure.App.csproj - a floating vpk could
-      # change delta / feed behaviour between releases with no corresponding code change. The
-      # global tool persists across the steps below (same runner, same job).
-      - name: Install Velopack CLI
+      - name: Publish the GitHub release
         shell: pwsh
-        run: dotnet tool install -g vpk --version 1.2.0
-
-      # Pulls the current latest (full) release's package + releases.win.json into .\Releases so the
-      # pack step can diff against it and emit a delta. continue-on-error: the very first delta
-      # release has no base, and a transient GitHub 5xx must not fail a release - pack then just
-      # produces a full-only package, exactly the old behaviour.
-      - name: Download latest release (delta base)
-        id: vpk_download
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          vpk download github `
-            --repoUrl https://github.com/${{ github.repository }} `
-            --token "${{ secrets.GITHUB_TOKEN }}"
-
-      - name: Pack with Velopack
-        shell: pwsh
-        run: |
-          if ("${{ steps.vpk_download.outcome }}" -ne "success") {
-            Write-Host "::warning::No delta base downloaded - this release will be full-only."
-          }
-          $version = "${{ github.ref_name }}" -replace '^v', ''
-          # Same package id (-u Procure) and exe name (-e Procure.exe) as every MAUI release: that is
-          # what makes an installed copy update in place. Do NOT change -u.
-          #
-          # The setup window is the splash image and nothing else - Velopack draws no title and no
-          # buttons over it, which is why Assets\splash.gif carries the app name in its own frames
-          # and leaves a clear band at the bottom for the progress bar tinted below.
-          vpk pack -u Procure -v $version -e Procure.exe `
-            -p Procure.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\publish `
-            --packTitle "RWC MM Tracker" `
-            --icon Procure.App\Assets\appicon.ico `
-            --splashImage Procure.App\Assets\splash.gif `
-            --splashProgressColor "#005FB8" `
-            --releaseNotes notes.md
-
-      # Surfaces the delta / full ratio in the run log so each release can be eyeballed. A ratio
-      # near 100% just means a broad change (a runtime bump) - informational, never a gate.
-      - name: Report delta size
-        shell: pwsh
-        run: |
-          $full = Get-ChildItem Releases -Filter "*-full.nupkg" | Select-Object -First 1
-          $delta = Get-ChildItem Releases -Filter "*-delta.nupkg" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($delta -and $full) {
-            $ratio = [math]::Round($delta.Length / $full.Length * 100)
-            Write-Host "Delta $([math]::Round($delta.Length/1MB,2)) MB / Full $([math]::Round($full.Length/1MB,1)) MB ($ratio% of full)"
-          } elseif ($full) {
-            Write-Host "::warning::Full-only release ($([math]::Round($full.Length/1MB,1)) MB) - no delta generated."
-          }
-
-      - name: Upload to GitHub Releases
-        shell: pwsh
-        run: |
-          # No --pre: a pushed tag is a shipped release, and installed apps see it on their next
-          # check. Tag only what has been tested.
-          vpk upload github --repoUrl https://github.com/${{ github.repository }} `
-            --publish --tag "${{ github.ref_name }}" --token "${{ secrets.GITHUB_TOKEN }}"
-
-          # vpk always uploads a legacy Squirrel-compat "RELEASES" file itself (not read from
-          # disk, so deleting it beforehand does nothing) - no client here uses it, strip it
-          # from the published release afterward instead.
-          gh release delete-asset "${{ github.ref_name }}" RELEASES -y --repo ${{ github.repository }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" --verify-tag --title "${{ github.ref_name }}" `
+            --notes-file notes.md --repo ${{ github.repository }} `
+            $env:INSTALLER dist/appcast.xml dist/appcast.xml.signature

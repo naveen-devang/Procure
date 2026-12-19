@@ -1,0 +1,87 @@
+name: Release (one-time move)
+
+# The move release: the new app (NetSparkle updates), packaged ONE last time with Velopack so copies still on
+# the old installer update to it as normal. Once on it, they find the first Inno release through
+# appcast.xml and move over; the new copy then removes the old one.
+#
+# Runs only for the move tag below (release.yml skips that same tag - keep the two the same). Full package
+# only: no delta. Delete this file once the move is over.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref_name == 'v2.7.0'   # MOVE_TAG - keep in step with release.yml
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Check this is the pushed tag
+        shell: pwsh
+        run: |
+          $head = git rev-parse HEAD
+          if ($head -ne "${{ github.sha }}") { throw "Checked out $head, but the tag points at ${{ github.sha }}." }
+          # The app must already trust the signing key, or the move release could never find its next update.
+          $appKey = [regex]::Match((Get-Content Procure.Core/Utilities/UpdateInstallRules.cs -Raw), 'PublicKey = "([^"]*)"').Groups[1].Value
+          if (-not $appKey) { throw "UpdateFeed.PublicKey is empty - add the update key before the move release." }
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          dotnet publish Procure.App/Procure.App.csproj -f net10.0-windows10.0.19041.0 -c Release `
+            -p:Version=$version `
+            -p:RuntimeIdentifier=win-x64 `
+            --self-contained `
+            -p:WindowsPackageType=None `
+            -p:WindowsAppSDKSelfContained=true
+
+      - name: Release notes from the commits since the previous tag
+        shell: pwsh
+        run: |
+          $currentTag = "${{ github.ref_name }}"
+          $prevTag = git describe --tags --abbrev=0 "$currentTag~1" 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $prevTag) {
+            git log --pretty=format:"- %s" | Out-File -FilePath notes.md -Encoding utf8
+          } else {
+            git log "$prevTag..$currentTag" --pretty=format:"- %s" | Out-File -FilePath notes.md -Encoding utf8
+          }
+          Get-Content notes.md
+
+      # Pinned to the Velopack library version in Procure.App.csproj.
+      - name: Install Velopack CLI
+        shell: pwsh
+        run: dotnet tool install -g vpk --version 1.2.0
+
+      - name: Pack with Velopack
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          # Same package id (-u Procure) and exe as every release before it, so installed copies update in place.
+          vpk pack -u Procure -v $version -e Procure.exe `
+            -p Procure.App\bin\Release\net10.0-windows10.0.19041.0\win-x64\publish `
+            --packTitle "RWC MM Tracker" `
+            --icon Procure.App\Assets\appicon.ico `
+            --splashImage Procure.App\Assets\splash.gif `
+            --splashProgressColor "#005FB8" `
+            --releaseNotes notes.md
+
+      - name: Upload to GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          vpk upload github --repoUrl https://github.com/${{ github.repository }} `
+            --publish --tag "${{ github.ref_name }}" --token "${{ secrets.GITHUB_TOKEN }}"
+          # vpk always adds a legacy "RELEASES" file no client here reads.
+          gh release delete-asset "${{ github.ref_name }}" RELEASES -y --repo ${{ github.repository }}
