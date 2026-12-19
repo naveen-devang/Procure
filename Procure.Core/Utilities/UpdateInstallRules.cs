@@ -13,7 +13,7 @@ namespace Procure.Utilities
 
         /// <summary>Ed25519 public key (base64). Empty until the owner creates the signing key; while empty no
         /// update is ever trusted, and the release workflow refuses to build.</summary>
-        public const string PublicKey = "";
+        public const string PublicKey = "xJh/EjdoqmICtfNWc1rRvX0rMcFlEqL3tdH8ZB3kblM=";
     }
 
     /// <summary>
