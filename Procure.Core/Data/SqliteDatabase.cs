@@ -77,6 +77,32 @@ namespace Procure.Data
             PruneOldBackups(dir);
         }
 
+        /// <summary>A checked copy of the database beside it, named procure_tracker.{label}-{time}.backup.db3 -
+        /// taken before the one-time move to the new installer. Throws if the copy cannot be made or read.</summary>
+        public async Task<string> BackupCopyAsync(string label)
+        {
+            var path = Path.Combine(DatabaseConstants.DatabaseDirectory,
+                $"procure_tracker.{label}-{DateTime.Now:yyyyMMdd-HHmmss}.backup.db3");
+            try
+            {
+                using (var connection = CreateConnection())
+                {
+                    await connection.OpenAsync().ConfigureAwait(false);
+                    using var cmd = connection.CreateCommand();
+                    cmd.CommandText = "VACUUM INTO '" + path.Replace("'", "''") + "';";   // see BackupBeforeMigrationAsync
+                    cmd.CommandTimeout = 0;
+                    await cmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+                }
+                await VerifyBackupAsync(path).ConfigureAwait(false);
+                return path;
+            }
+            catch
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+                throw;
+            }
+        }
+
         /// <summary>Opens the copy and reads from it. A file of the right size that SQLite cannot open
         /// is not a backup, and finding that out now - while the original is still untouched - is the
         /// whole point.</summary>

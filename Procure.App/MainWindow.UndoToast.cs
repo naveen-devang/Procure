@@ -114,4 +114,22 @@ public sealed partial class MainWindow
         _closeAfterDeletes = true;
         Close();
     }
+
+    /// <summary>The installer is waiting for this app to exit: finish any delete still in its Undo window,
+    /// as closing the window does, then close.</summary>
+    public async Task CloseForUpdateAsync()
+    {
+        // Rehearsal builds only: hold the close, to prove a slow close is reported on the next launch.
+        if (Procure.Utilities.BuildFlavor.IsTestBuild
+            && int.TryParse(Environment.GetEnvironmentVariable("PROCURE_TEST_CLOSE_DELAY_S"), out var holdSeconds))
+            await Task.Delay(TimeSpan.FromSeconds(holdSeconds));
+
+        if (_undo is { IsBusy: true })
+        {
+            try { await _undo.CommitNowAsync(); }
+            catch (Exception ex) { CrashLog.Write("Undo: delete before the update failed", ex); }
+        }
+        _closeAfterDeletes = true;
+        Close();
+    }
 }

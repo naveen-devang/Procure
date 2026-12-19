@@ -19,9 +19,5 @@ namespace Procure.Models
         public bool IsUpdateAvailable { get; set; }
         public string CurrentVersionString { get; set; } = string.Empty;
         public string LatestVersionString { get; set; } = string.Empty;
-
-        // True when the download will be a small Velopack delta (patched against the installed
-        // version) rather than the full package. SizeBytes then holds the delta size, not the full.
-        public bool IsDeltaDownload { get; set; }
     }
 }

@@ -1,50 +1,47 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Velopack;
-using Velopack.Sources;
+using NetSparkleUpdater;
+using NetSparkleUpdater.Configurations;
+using NetSparkleUpdater.Enums;
+using NetSparkleUpdater.Interfaces;
+using NetSparkleUpdater.SignatureVerifiers;
 using Procure.Services;
 using Procure.Utilities;
 using UpdateInfo = Procure.Models.UpdateInfo;
-using VelopackUpdateInfo = Velopack.UpdateInfo;
 
 namespace Procure.App.Platform;
 
-// WinUI port of the MAUI UpdateService. Identical Velopack-backed logic; the only MAUI
-// dependency was Launcher.Default.OpenAsync for "open the release page", now Process.Start.
+/// <summary>
+/// Finds, downloads and installs updates with NetSparkle, using none of its own windows: the update list
+/// (appcast.xml on the latest GitHub release) and every installer must carry a valid Ed25519 signature.
+/// Installing closes the app through its normal close path; NetSparkle's helper then runs the Inno
+/// installer, which reopens the app.
+/// </summary>
 public sealed class UpdateService : IUpdateService
 {
     private static readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
 
     private readonly ILogger<UpdateService>? _logger;
-
-    // Lazy + guarded: on an unpackaged dev build there is no VelopackLocator, and the
-    // UpdateManager ctor throws. That is not an error - there is just nothing to update.
-    private readonly Lazy<UpdateManager?> _managerLazy = new(() =>
-    {
-        try
-        {
-            return new UpdateManager(new GithubSource(
-                $"https://github.com/{Procure.AppConstants.GitHubRepository}", null, prerelease: false));
-        }
-        catch
-        {
-            return null;
-        }
-    });
-
-    private UpdateManager? Mgr => _managerLazy.Value;
-
-    private VelopackUpdateInfo? _pendingUpdate;
-
     private readonly UpdateDownloadCoordinator _download = new();
     private volatile bool _isChecking;
+
+    private SparkleUpdater? _sparkle;
+    private AppCastItem? _pendingItem;
+    private string? _downloadedPath;
+
+    /// <summary>How this copy was installed; only an installed copy checks for updates.</summary>
+    public InstallKind Kind { get; } = UpdateInstallRules.Detect(AppContext.BaseDirectory, File.Exists,
+        UpdateInstallRules.InnoRoot(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), BuildFlavor.IsTestBuild));
 
     public UpdateDownloadStatus DownloadStatus => _download.Status;
     public double DownloadProgress => _download.Progress;
@@ -56,13 +53,12 @@ public sealed class UpdateService : IUpdateService
 
     private void RaiseState() => UpdateStateChanged?.Invoke(this, EventArgs.Empty);
 
-    public string CurrentVersionString =>
-        Mgr is { IsInstalled: true, CurrentVersion: { } cv }
-            ? cv.ToString()
-            : "Dev build";
+    private static readonly Version _assemblyVersion =
+        System.Reflection.Assembly.GetEntryAssembly()?.GetName().Version is { } v ? new Version(v.Major, v.Minor, Math.Max(v.Build, 0)) : new Version(1, 0, 0);
 
-    public Version CurrentVersion =>
-        Version.TryParse(CurrentVersionString, out var v) ? v : new Version(1, 0, 0);
+    public string CurrentVersionString => Kind == InstallKind.None ? "Dev build" : _assemblyVersion.ToString();
+
+    public Version CurrentVersion => _assemblyVersion;
 
     public UpdateService(ILogger<UpdateService>? logger = null)
     {
@@ -70,17 +66,42 @@ public sealed class UpdateService : IUpdateService
         _download.Changed += (_, _) => RaiseState();
     }
 
+    private SparkleUpdater Sparkle()
+    {
+        if (_sparkle is not null) return _sparkle;
+
+        var (feed, key) = UpdateInstallRules.Feed(BuildFlavor.IsTestBuild, Environment.GetEnvironmentVariable);
+        // With no key NetSparkle would look for a key file on disk instead; never let it.
+        if (string.IsNullOrWhiteSpace(key))
+            throw new InvalidOperationException("This copy of Procure has no update key, so it cannot check for updates.");
+
+        var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Procure.exe");
+        var downloads = Path.Combine(Path.GetTempPath(), BuildFlavor.IsTestBuild ? "ProcureTest-updates" : "Procure-updates");
+        Directory.CreateDirectory(downloads);
+
+        var sparkle = new SparkleUpdater(feed,
+            new Ed25519Checker(SecurityMode.Strict, key, publicKeyFile: null, readFileBeingVerifiedInChunks: true), exe)
+        {
+            UIFactory = null,
+            // Kept in memory: no registry keys, and Procure's own scheduler decides when to check.
+            Configuration = new FixedVersionConfiguration(exe, _assemblyVersion.ToString()),
+            RelaunchAfterUpdate = false,   // the installer reopens the app once it has finished
+            CustomInstallerArguments = "/SILENT /SP- /NORESTART /PROCUREUPDATE=1",
+            TmpDownloadFilePath = downloads,
+            CheckServerFileName = false,   // name the download after the link, which is the installer's name
+            LogWriter = BuildFlavor.IsTestBuild ? new CrashLogWriter() : new LogWriter(LogWriterOutputMode.None),
+        };
+        sparkle.CloseApplicationAsync += CloseForInstallAsync;
+        return _sparkle = sparkle;
+    }
+
     public async Task<UpdateInfo> CheckForUpdatesAsync(string repoOwnerAndName)
     {
-        var result = new UpdateInfo
-        {
-            CurrentVersionString = CurrentVersionString,
-            IsUpdateAvailable = false
-        };
+        var result = new UpdateInfo { CurrentVersionString = CurrentVersionString, IsUpdateAvailable = false };
 
-        if (string.IsNullOrWhiteSpace(repoOwnerAndName) || !repoOwnerAndName.Contains('/'))
+        if (Kind == InstallKind.None)
         {
-            _logger?.LogWarning("Invalid repository name format for update check: {Repo}", repoOwnerAndName);
+            _logger?.LogInformation("Not an installed copy - skipping the update check.");
             return result;
         }
 
@@ -88,59 +109,59 @@ public sealed class UpdateService : IUpdateService
         RaiseState();
         try
         {
-            if (Mgr is not { IsInstalled: true } mgr)
-            {
-                _logger?.LogInformation("Velopack reports app is not installed - skipping update check.");
-                return result;
-            }
+            var sparkle = Sparkle();
 
-            // GitHub's release list is sometimes slow or down (a 504 after 11 s) and Velopack's own request
-            // has no short timeout, so Settings sat on "Checking..." for a long time. Give up after
-            // UpdateCheckMessages.Timeout; the abandoned request finishes (or fails) unobserved.
-            var check = mgr.CheckForUpdatesAsync();
-            if (await Task.WhenAny(check, Task.Delay(Procure.Utilities.UpdateCheckMessages.Timeout)) != check)
+            // GitHub is sometimes slow or down; give up after UpdateCheckMessages.Timeout rather than leave
+            // Settings on "Checking..." - the abandoned request finishes (or fails) unobserved.
+            var check = sparkle.CheckForUpdatesQuietly();
+            if (await Task.WhenAny(check, Task.Delay(UpdateCheckMessages.Timeout)) != check)
             {
                 _ = check.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 throw new TimeoutException("Update check timed out.");
             }
-            _pendingUpdate = await check;
-            if (_pendingUpdate == null)
+            var info = await check;
+
+            var status = info.Status switch
             {
-                return result;
+                UpdateStatus.UpdateAvailable => NetSparkleStatus.UpdateAvailable,
+                UpdateStatus.UpdateNotAvailable => NetSparkleStatus.UpdateNotAvailable,
+                UpdateStatus.UserSkipped => NetSparkleStatus.UserSkipped,
+                _ => NetSparkleStatus.CouldNotDetermine,
+            };
+            var missing = status == NetSparkleStatus.CouldNotDetermine && await FeedIsMissingAsync(sparkle.AppCastUrl);
+            switch (UpdateFeedResult.Classify(status, missing))
+            {
+                case FeedOutcome.Failed:
+                    throw new InvalidOperationException("The update list could not be read, or its signature did not check out.");
+                case FeedOutcome.UpToDate:
+                    return result;
             }
 
-            var asset = _pendingUpdate.TargetFullRelease;
-            result.TagName = $"v{asset.Version}";
+            var item = info.Updates
+                .Where(i => !string.IsNullOrWhiteSpace(i.DownloadLink) && ParseVersion(i.Version) is { } iv && iv > CurrentVersion)
+                .MaxBy(i => ParseVersion(i.Version));
+            if (item is null) return result;
+
+            var version = ParseVersion(item.Version)!;
+            _pendingItem = item;
+            result.Version = version;
+            result.LatestVersionString = version.ToString();
+            result.TagName = $"v{version}";
             result.Title = result.TagName;
-            result.ReleaseNotes = asset.NotesMarkdown ?? string.Empty;
             result.ReleaseUrl = $"https://github.com/{repoOwnerAndName.Trim().Trim('/')}/releases/tag/{result.TagName}";
-            result.DownloadUrl = result.ReleaseUrl;
-            result.LatestVersionString = asset.Version.ToString();
-
-            var deltas = _pendingUpdate.DeltasToTarget?.ToArray() ?? Array.Empty<VelopackAsset>();
-            if (deltas.Length > 0)
-            {
-                result.SizeBytes = deltas.Sum(d => d.Size);
-                result.AssetName = deltas[^1].FileName;
-                result.IsDeltaDownload = true;
-            }
-            else
-            {
-                result.SizeBytes = asset.Size;
-                result.AssetName = asset.FileName;
-            }
+            result.DownloadUrl = item.DownloadLink!;
+            result.AssetName = Path.GetFileName(new Uri(item.DownloadLink!).LocalPath);
+            result.SizeBytes = item.UpdateSize;
+            result.PublishedAt = item.PublicationDate == default ? null : item.PublicationDate;
+            result.ReleaseNotes = await GetReleaseNotesForVersionAsync(repoOwnerAndName, result.TagName) ?? item.Description ?? string.Empty;
             result.IsUpdateAvailable = true;
-            if (Version.TryParse(asset.Version.ToString().Split('-')[0], out var v))
-            {
-                result.Version = v;
-            }
 
             LastKnownUpdate = result;
             return result;
         }
         catch (Exception ex)
         {
-            _logger?.LogError(ex, "Failed to check for updates on {Repo}", repoOwnerAndName);
+            _logger?.LogError(ex, "Update check failed");
             throw;
         }
         finally
@@ -150,103 +171,152 @@ public sealed class UpdateService : IUpdateService
         }
     }
 
+    /// <summary>"2.6.0", "2.6.0-beta" or "2.6.0.0" → 2.6.0.</summary>
+    private static Version? ParseVersion(string? text) =>
+        Version.TryParse((text ?? "").Split('-', '+')[0], out var v) ? new Version(v.Major, v.Minor, Math.Max(v.Build, 0)) : null;
+
+    /// <summary>True when the update list itself is not published (404) - the normal state while the newest
+    /// release is the one-time move release - as opposed to the network or GitHub being down.</summary>
+    private static async Task<bool> FeedIsMissingAsync(string url)
+    {
+        try
+        {
+            using var response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            return response.StatusCode == HttpStatusCode.NotFound;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public async Task<string> DownloadUpdateAsync(UpdateInfo update, IProgress<double>? progress = null, CancellationToken ct = default)
     {
-        if (_pendingUpdate == null || Mgr is not { } mgr)
-        {
+        if (_pendingItem is not { } item || _sparkle is not { } sparkle)
             throw new InvalidOperationException("No pending update to download - call CheckForUpdatesAsync first.");
-        }
 
-        var pending = _pendingUpdate;
-        var deltaCount = pending.DeltasToTarget?.Length ?? 0;
-        var tag = string.IsNullOrWhiteSpace(update.TagName) ? $"v{pending.TargetFullRelease.Version}" : update.TagName;
-
+        var tag = string.IsNullOrWhiteSpace(update.TagName) ? $"v{item.Version}" : update.TagName;
         await _download.RunAsync(tag, async (coordProgress, token) =>
         {
-            var sw = Stopwatch.StartNew();
-            await mgr.DownloadUpdatesAsync(pending, p =>
+            ClearOldInstallers(sparkle.TmpDownloadFilePath, update.AssetName);
+
+            var done = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void OnProgress(object s, AppCastItem i, NetSparkleUpdater.Events.ItemDownloadProgressEventArgs e)
             {
-                var f = p / 100.0;
+                var f = e.ProgressPercentage / 100.0;
                 coordProgress.Report(f);
                 progress?.Report(f);
-            }, token).ConfigureAwait(false);
-            sw.Stop();
+            }
+            void OnFinished(AppCastItem i, string path) => done.TrySetResult(path);
+            void OnError(AppCastItem i, string? path, Exception e) => done.TrySetException(e);
+            void OnCanceled(AppCastItem i, string path) => done.TrySetCanceled();
 
+            sparkle.DownloadMadeProgress += OnProgress;
+            sparkle.DownloadFinished += OnFinished;
+            sparkle.DownloadHadError += OnError;
+            sparkle.DownloadCanceled += OnCanceled;
+            using var cancel = token.Register(() => { sparkle.CancelFileDownload(); done.TrySetCanceled(); });
+            var sw = Stopwatch.StartNew();
             try
             {
-                var expected = update.IsDeltaDownload
-                    ? $"delta x{deltaCount}, ~{update.SizeBytes / 1048576.0:F1} MB"
-                    : $"full, ~{update.SizeBytes / 1048576.0:F1} MB";
-                CrashLog.Write($"UPDATE DOWNLOAD {tag}: {expected}, took {sw.Elapsed.TotalSeconds:F1}s");
+                await sparkle.InitAndBeginDownload(item);
+                _downloadedPath = await done.Task;   // only a file whose signature checked out gets here
             }
+            finally
+            {
+                sparkle.DownloadMadeProgress -= OnProgress;
+                sparkle.DownloadFinished -= OnFinished;
+                sparkle.DownloadHadError -= OnError;
+                sparkle.DownloadCanceled -= OnCanceled;
+            }
+            try { CrashLog.Write($"UPDATE DOWNLOAD {tag}: ~{update.SizeBytes / 1048576.0:F1} MB, took {sw.Elapsed.TotalSeconds:F1}s"); }
             catch { /* logging must never break the update */ }
         }, ct).ConfigureAwait(false);
 
         progress?.Report(1.0);
-        return "velopack-update-ready";
+        return _downloadedPath ?? throw new InvalidOperationException("The update download did not finish.");
     }
 
-    public bool LaunchInstaller(string installerPath)
+    /// <summary>Each update is a full installer of about 100 MB; keep only the one being fetched.</summary>
+    private static void ClearOldInstallers(string? dir, string keep)
     {
-        if (_pendingUpdate == null || Mgr is not { } mgr)
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+        foreach (var file in Directory.EnumerateFiles(dir))
         {
-            _logger?.LogError("LaunchInstaller called with no pending Velopack update.");
+            if (string.Equals(Path.GetFileName(file), keep, StringComparison.OrdinalIgnoreCase)) continue;
+            try { File.Delete(file); } catch { /* in use or gone - the next download tries again */ }
+        }
+    }
+
+    public async Task<bool> InstallAsync()
+    {
+        if (_pendingItem is not { } item || _sparkle is not { } sparkle || _downloadedPath is not { } installerPath || !File.Exists(installerPath))
+        {
+            _logger?.LogError("InstallAsync called with nothing downloaded.");
             return false;
         }
 
-        try
+        var failed = false;
+        bool OnFailed(InstallUpdateFailureReason reason, string? path)
         {
-            // silent: true keeps Velopack's own "Installing Update… [OK]" message box off the
-            // screen. ApplyUpdatesAndRestart shows it, which put a second, plainer progress window
-            // in front of the update window this app just showed. Same work, no stock dialog:
-            // hand over, then exit so Update.exe can swap the files - which is exactly what
-            // ApplyUpdatesAndRestart does internally, minus the box.
-            // Velopack's own "wait for this process to exit" step fails here ("Access is denied ...
-            // Continuing" in velopack_Procure.log), so Update.exe starts swapping files the instant it is
-            // launched while this process may still hold them - and a swap that loses that race leaves the
-            // old version in place, silently. So Update.exe is started a few seconds LATER by a hidden
-            // helper, after this process has exited. Same arguments Velopack itself passes (restart is its
-            // default); if the helper cannot start, fall back to the plain call.
-            UpdateStateStore.SetPendingApplyVersion(_pendingUpdate.TargetFullRelease.Version.ToString());
-            if (!TryStartDelayedApply(_pendingUpdate.TargetFullRelease))
-                mgr.WaitExitThenApplyUpdates(_pendingUpdate.TargetFullRelease, silent: true, restart: true);
-            _logger?.LogInformation("Velopack update handed over; exiting for the swap.");
-            Environment.Exit(0);
+            failed = true;
+            CrashLog.Write($"UPDATE INSTALL NOT STARTED: {reason}");
             return true;
         }
-        catch (Exception ex)
-        {
-            _logger?.LogError(ex, "Failed to apply Velopack update.");
-            return false;
-        }
-    }
 
-    private bool TryStartDelayedApply(VelopackAsset target)
-    {
         try
         {
-            var loc = Velopack.Locators.VelopackLocator.Current;
-            var package = System.IO.Path.Combine(loc.PackagesDir!, target.FileName);
-            if (!System.IO.File.Exists(package) || !System.IO.File.Exists(loc.UpdateExePath)) return false;
-
-            // ping is the no-console "sleep" that works from a hidden cmd (timeout.exe needs a console).
-            var apply = $"\"{loc.UpdateExePath}\" --silent apply --package \"{package}\" " +
-                        $"--rootDir \"{loc.RootAppDir}\" --packageDir \"{loc.PackagesDir}\"";
-            Process.Start(new ProcessStartInfo("cmd.exe", $"/s /c \"ping -n 5 127.0.0.1 >nul & {apply}\"")
+            // The one-time move from the old installer: take a checked copy of the database first, and
+            // don't go on without one.
+            if (Kind == InstallKind.Velopack)
             {
-                CreateNoWindow = true,
-                UseShellExecute = false,
-                WorkingDirectory = loc.RootAppDir!,   // not current\: the swap renames that folder
-                WindowStyle = ProcessWindowStyle.Hidden,
-            });
-            CrashLog.Write($"UPDATE APPLY {target.Version}: Update.exe scheduled 4s after exit");
-            return true;
+                var copy = await App.Services.GetRequiredService<Procure.Data.SqliteDatabase>().BackupCopyAsync("pre-move");
+                CrashLog.Write($"UPDATE MOVE: database copy {Path.GetFileName(copy)} checked");
+            }
+
+            UpdateStateStore.SetPendingApplyVersion(ParseVersion(item.Version)?.ToString() ?? item.Version);
+            sparkle.InstallUpdateFailed += OnFailed;
+            CrashLog.Write($"UPDATE INSTALL {item.Version}: handing over to the installer");
+            // Checks the installer's signature again, starts the helper that waits for this process to exit
+            // and then runs it, and asks the app to close (CloseForInstallAsync).
+            await sparkle.InstallUpdate(item, installerPath);
         }
         catch (Exception ex)
         {
-            _logger?.LogWarning(ex, "Could not schedule the delayed apply; using Velopack's own handover.");
-            return false;
+            CrashLog.Write("UPDATE INSTALL failed", ex);
+            failed = true;
         }
+        finally
+        {
+            sparkle.InstallUpdateFailed -= OnFailed;
+        }
+
+        if (failed) UpdateStateStore.SetPendingApplyVersion(null);   // nothing was handed over
+        return !failed;
+    }
+
+    /// <summary>NetSparkle's helper waits up to 90 s for this process to exit before it gives up on the
+    /// installer, so this closes the window the normal way (finishing any delete still in its Undo window)
+    /// and ends the app.</summary>
+    private Task CloseForInstallAsync()
+    {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        App.UiQueue.TryEnqueue(async () =>
+        {
+            try
+            {
+                if (App.Services.GetRequiredService<ShellContext>().Window is MainWindow main)
+                    await main.CloseForUpdateAsync();
+                Microsoft.UI.Xaml.Application.Current.Exit();
+            }
+            catch (Exception ex)
+            {
+                CrashLog.Write("UPDATE: closing for the installer failed", ex);
+                Microsoft.UI.Xaml.Application.Current.Exit();
+            }
+            closed.TrySetResult();
+        });
+        return closed.Task;
     }
 
     public async Task<string?> GetReleaseNotesForVersionAsync(string repoOwnerAndName, string version)
@@ -260,7 +330,7 @@ public sealed class UpdateService : IUpdateService
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.UserAgent.Add(new ProductInfoHeaderValue("Procure-App", version));
+            request.Headers.UserAgent.Add(new ProductInfoHeaderValue("Procure-App", version.TrimStart('v')));
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github.v3+json"));
 
             using var response = await _httpClient.SendAsync(request);
@@ -288,5 +358,23 @@ public sealed class UpdateService : IUpdateService
             _logger?.LogError(ex, "Failed to open release URL in browser: {Url}", releaseUrl);
         }
         return Task.CompletedTask;
+    }
+
+    /// <summary>NetSparkle's settings kept in memory, with the version Procure reports for itself rather than
+    /// the exe's product-version text (which the build may decorate with a commit id).</summary>
+    private sealed class FixedVersionConfiguration : DefaultConfiguration
+    {
+        public FixedVersionConfiguration(string exe, string version)
+            : base(new NetSparkleUpdater.AssemblyAccessors.AssemblyDiagnosticsAccessor(exe)) => InstalledVersion = version;
+    }
+
+    /// <summary>Test builds only: NetSparkle's steps go to crash.log, for the rehearsal.</summary>
+    private sealed class CrashLogWriter : LogWriter
+    {
+        public override void PrintMessage(string message, params object[]? arguments)
+        {
+            try { CrashLog.Write("NetSparkle: " + (arguments is { Length: > 0 } ? string.Format(message, arguments) : message)); }
+            catch { /* never break an update over a log line */ }
+        }
     }
 }

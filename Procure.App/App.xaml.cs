@@ -18,6 +18,8 @@ public partial class App : Application
     public static IServiceProvider Services { get; private set; } = null!;
     public static DispatcherQueue UiQueue { get; private set; } = null!;
 
+    private static System.Threading.Mutex? _running;
+
     public App()
     {
         // Must run before anything else - lets Velopack intercept install/update/uninstall
@@ -31,6 +33,11 @@ public partial class App : Application
         // updater cannot rename it, quietly puts the old version back, and every later update fails the
         // same way until a reinstall. Working from the data folder keeps current\ free.
         try { Environment.CurrentDirectory = Procure.AppPaths.AppData; } catch { /* best effort */ }
+
+        // The installer waits while this name exists, so it never replaces files under a running copy.
+        // Held, never waited on: a second copy still opens as before.
+        _running = new System.Threading.Mutex(false,
+            Procure.Utilities.BuildFlavor.IsTestBuild ? "RWCMMTracker.Procure.Running.Test" : "RWCMMTracker.Procure.Running");
 
         InitializeComponent();
         UiQueue = DispatcherQueue.GetForCurrentThread();

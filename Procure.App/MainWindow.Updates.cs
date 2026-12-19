@@ -248,8 +248,8 @@ public sealed partial class MainWindow
         RefreshUpdateReadyVisibility();   // the quiet card comes back once the window is dismissed
     }
 
-    // Already downloaded; Velopack applies it and relaunches, exiting this process on success. The
-    // message is set BEFORE the call, which is the only moment left to explain the app vanishing.
+    // Already downloaded; the installer runs once this app has closed, then reopens it. The message is
+    // set BEFORE the call, which is the only moment left to explain the app vanishing.
     private void UpdateDialogInstall_Click(object sender, RoutedEventArgs e)
     {
         _updateInstalling = true;
@@ -260,7 +260,7 @@ public sealed partial class MainWindow
         UpdateDialogLater.IsEnabled = false;
 
         // Give the frame a chance to paint the message above before the process is taken down.
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, async () =>
         {
             if (_updatePreview)
             {
@@ -268,7 +268,7 @@ public sealed partial class MainWindow
                 return;
             }
 
-            if (App.Services.GetRequiredService<IUpdateService>().LaunchInstaller(string.Empty)) return;
+            if (await App.Services.GetRequiredService<IUpdateService>().InstallAsync()) return;
 
             _updateInstalling = false;
             UpdateDialogStatus.Text = "The update could not be installed. Try again from Settings.";

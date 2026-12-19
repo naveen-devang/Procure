@@ -521,16 +521,10 @@ namespace Procure.PageModels
         {
             if (UpdateInfo == null) return;
 
-            // Already downloaded (here or by the startup auto-download) - go straight to applying.
-            if (_updateService.DownloadStatus == UpdateDownloadStatus.Done)
-            {
-                await LaunchAndOfferRestartAsync();
-                return;
-            }
-
-            // A download is already running (the auto-download). Nothing to start - the progress
-            // bar is already following the shared state.
-            if (_updateService.DownloadStatus == UpdateDownloadStatus.Running) return;
+            // Already downloaded, or downloading (the startup auto-download): nothing to start. The page
+            // follows the shared state, and "Install and restart" opens the update window, which says the
+            // app is about to close before it does.
+            if (_updateService.DownloadStatus is UpdateDownloadStatus.Done or UpdateDownloadStatus.Running) return;
 
             if (string.IsNullOrWhiteSpace(UpdateInfo.DownloadUrl))
             {
@@ -544,7 +538,6 @@ namespace Procure.PageModels
                 // Progress + IsDownloading are driven by UpdateStateChanged -> SyncFromUpdateService,
                 // so the auto-download and this click show the same bar.
                 await _updateService.DownloadUpdateAsync(UpdateInfo);
-                await LaunchAndOfferRestartAsync();
             }
             catch (Exception ex)
             {
@@ -552,25 +545,6 @@ namespace Procure.PageModels
                 UpdateStatusMessage = $"Download failed: {ex.Message}";
                 _errorHandler.HandleError(ex);
             }
-        }
-
-        private async Task LaunchAndOfferRestartAsync()
-        {
-            UpdateStatusMessage = "Applying update...";
-            var launched = _updateService.LaunchInstaller("velopack-update-ready");
-            if (!launched)
-            {
-                await OpenReleasePageAsync();
-                return;
-            }
-
-            var exit = await _dialogs.DisplayAlertAsync(
-                "Update Ready",
-                "The update is downloaded and ready. Close the app now to finish installing?",
-                "Restart Now",
-                "Later");
-
-            if (exit) _appHost.Quit();
         }
 
         [RelayCommand]

@@ -12,11 +12,13 @@ namespace Procure.Services
         Version CurrentVersion { get; }
         Task<UpdateInfo> CheckForUpdatesAsync(string repoOwnerAndName);
         Task<string> DownloadUpdateAsync(UpdateInfo update, IProgress<double>? progress = null, CancellationToken ct = default);
-        bool LaunchInstaller(string installerPath);
+        /// <summary>Hands the downloaded installer over and closes the app; false if nothing was handed over
+        /// (no download, a bad signature, or the database copy before the move failed).</summary>
+        Task<bool> InstallAsync();
         Task OpenReleaseInBrowserAsync(string releaseUrl);
 
         // Shared download state - one owner, so the startup auto-download and the Settings button
-        // can't run two Velopack fetches at once, and Settings can show a background download live.
+        // can't run two downloads at once, and Settings can show a background download live.
         UpdateDownloadStatus DownloadStatus { get; }
         double DownloadProgress { get; }
         string? PendingUpdateTag { get; }
@@ -24,9 +26,8 @@ namespace Procure.Services
         bool IsUpdateBusy { get; }
         event EventHandler? UpdateStateChanged;
 
-        // Independent of the Velopack-backed check above (which only looks at the *latest*
-        // available release) - this looks up the notes for whatever version is currently
-        // running, for the one-time "What's New" prompt shown right after an update lands.
+        // The notes for any version (the check above only knows the latest) - for the one-time
+        // "What's New" prompt shown right after an update lands.
         Task<string?> GetReleaseNotesForVersionAsync(string repoOwnerAndName, string version);
     }
 }
