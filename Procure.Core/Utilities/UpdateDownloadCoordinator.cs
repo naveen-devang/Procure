@@ -104,6 +104,13 @@ namespace Procure.Utilities
             }
         }
 
+        /// <summary>Clears a Failed state back to Idle so a new update check shows its own result instead of
+        /// the old failure. A running or finished download is kept.</summary>
+        public void ClearFailure()
+        {
+            if (Status == UpdateDownloadStatus.Failed) Reset();
+        }
+
         private void SetStatus(UpdateDownloadStatus s)
         {
             Status = s;

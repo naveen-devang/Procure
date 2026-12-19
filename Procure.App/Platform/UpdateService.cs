@@ -105,6 +105,7 @@ public sealed class UpdateService : IUpdateService
             return result;
         }
 
+        _download.ClearFailure();   // a fresh check reports its own result, not the last failed download
         _isChecking = true;
         RaiseState();
         try

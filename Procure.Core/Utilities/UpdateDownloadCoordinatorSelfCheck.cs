@@ -22,6 +22,7 @@ namespace Procure.Utilities
                 ProgressAndCompletion();
                 FailurePropagatesAndCanRetry();
                 CompletedTagDoesNotReRun();
+                NewCheckClearsOnlyAFailure();
                 Debug.WriteLine("UPDATE DOWNLOAD COORDINATOR SELF-CHECKS PASSED");
                 CrashLog.Write("UPDATE DOWNLOAD COORDINATOR SELF-CHECKS PASSED");
             }
@@ -101,6 +102,22 @@ namespace Procure.Utilities
             c.RunAsync("v3", (_, _) => { retryCalls++; return Task.CompletedTask; }).GetAwaiter().GetResult();
             Assert(retryCalls == 1, "a retry after Reset actually runs");
             Assert(c.Status == UpdateDownloadStatus.Done, "retry completes");
+        }
+
+        /// <summary>A new update check clears a failed download, so Settings shows that check's result
+        /// rather than "download failed" from before - but a finished download stays ready.</summary>
+        private static void NewCheckClearsOnlyAFailure()
+        {
+            var failed = new UpdateDownloadCoordinator();
+            try { failed.RunAsync("v6", (_, _) => throw new InvalidOperationException("bad signature")).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException) { }
+            failed.ClearFailure();
+            Assert(failed.Status == UpdateDownloadStatus.Idle && failed.Error is null, "a failed download is cleared");
+
+            var done = new UpdateDownloadCoordinator();
+            done.RunAsync("v7", (_, _) => Task.CompletedTask).GetAwaiter().GetResult();
+            done.ClearFailure();
+            Assert(done.Status == UpdateDownloadStatus.Done && done.VersionTag == "v7", "a finished download stays ready to install");
         }
 
         private static void CompletedTagDoesNotReRun()
