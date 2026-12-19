@@ -16,12 +16,12 @@ public static class AppPaths
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         Environment.GetEnvironmentVariable, Utilities.BuildFlavor.IsTestBuild);
 
-    /// <summary>A test build may move the data folder with PROCURE_APPDATA_DIR, so a rehearsal never
-    /// touches the real settings or update state. Every other build ignores it.</summary>
+    /// <summary>A test build never uses the real data folder (settings, database, update state): it takes
+    /// PROCURE_APPDATA_DIR, or a folder of its own when that is not set. Every other build ignores it.</summary>
     internal static string Resolve(string localAppData, Func<string, string?> env, bool testBuild) =>
-        testBuild && env("PROCURE_APPDATA_DIR") is { Length: > 0 } dir
-            ? Path.GetFullPath(dir)
-            : Path.Combine(localAppData, "User Name", "com.companyname.procure", "Data");
+        !testBuild ? Path.Combine(localAppData, "User Name", "com.companyname.procure", "Data")
+        : env("PROCURE_APPDATA_DIR") is { Length: > 0 } dir ? Path.GetFullPath(dir)
+        : Path.Combine(localAppData, "ProcureTest", "Data");
 
     static AppPaths() => Directory.CreateDirectory(AppData);
 }

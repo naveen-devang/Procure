@@ -87,7 +87,11 @@ namespace Procure.Utilities
             const string real = @"C:\U\AppData\Local\User Name\com.companyname.procure\Data";
             Check(AppPaths.Resolve(local, env, testBuild: false) == real, "a release build ignores PROCURE_APPDATA_DIR");
             Check(AppPaths.Resolve(local, env, testBuild: true) == @"C:\Scratch\appdata", "a test build uses PROCURE_APPDATA_DIR");
-            Check(AppPaths.Resolve(local, _ => "", testBuild: true) == real, "an empty PROCURE_APPDATA_DIR is ignored, never the working folder");
+            // A test copy started without the variable (from its own shortcut, say) must never open the real
+            // database or settings: it keeps to a folder of its own. An empty value is "not set", never the working folder.
+            const string testOwn = @"C:\U\AppData\Local\ProcureTest\Data";
+            Check(AppPaths.Resolve(local, _ => null, testBuild: true) == testOwn, "a test build without PROCURE_APPDATA_DIR uses its own folder");
+            Check(AppPaths.Resolve(local, _ => "", testBuild: true) == testOwn, "an empty PROCURE_APPDATA_DIR is not set, never the working folder");
             Check(!BuildFlavor.IsTestBuild, "the everyday build is not a test build");
             Check(AppPaths.AppData.EndsWith(@"User Name\com.companyname.procure\Data", StringComparison.OrdinalIgnoreCase),
                 "this build's data folder is the real one: " + AppPaths.AppData);
