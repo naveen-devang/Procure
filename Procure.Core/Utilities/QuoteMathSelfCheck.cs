@@ -81,7 +81,17 @@ namespace Procure.Utilities
             // Rate rows follow the lines' currencies.
             var rows = new List<Procure.Models.QuoteRateRow>();
             QuoteMath.SyncRateRows(rows, "AED", new[] { null, "usd", "USD" }, "AED", settings);
-            Check(rows.Count == 1 && rows[0].Currency == "USD" && rows[0].Rate == 3.6725m, "one USD row from Settings");
+            Check(rows.Count == 1 && rows[0].Currency == "USD" && rows[0].Rate == 3.6725m && !rows[0].NeedsEntry, "one USD row from Settings, with no box to fill");
+            var jpy = new List<Procure.Models.QuoteRateRow>();
+            QuoteMath.SyncRateRows(jpy, "AED", new[] { "JPY" }, "AED", settings);
+            Check(jpy.Single() is { Rate: null, NeedsEntry: true }, "a currency Settings has no rate for asks for one");
+            jpy[0].Rate = 0.0245m;
+            QuoteMath.SyncRateRows(jpy, "AED", new[] { "JPY" }, "AED", settings);
+            Check(jpy.Single() is { Rate: 0.0245m, NeedsEntry: true }, "and its box stays once typed in");
+            var savedJpy = new List<Procure.Models.QuoteRateRow>();
+            QuoteMath.SyncRateRows(savedJpy, "AED", new[] { "JPY" }, "AED", settings,
+                new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase) { ["JPY"] = 0.0245m });
+            Check(savedJpy.Single() is { Rate: 0.0245m, NeedsEntry: false }, "a rate kept with the quote needs no box when reopened");
             rows[0].Rate = 3.7m;
             QuoteMath.SyncRateRows(rows, "AED", new[] { "USD", "EUR" }, "AED", settings);
             Check(rows.Count == 2 && rows[0].Rate == 3.7m && rows[1].Rate == 4.2m, "a typed rate is kept; EUR added");
@@ -212,8 +222,13 @@ namespace Procure.Utilities
             var quote37 = SampleQuote(); quote37.Rates = "USD=3.70";
             var card2 = new Procure.Models.PoRfqSelection(quote37);
             card2.UseSettingsRates("AED", poSettings);
-            Check(card2.RateRows.Count == 1 && card2.RateRows[0].Currency == "USD" && card2.RateRows[0].Rate == 3.70m && card2.HasRateRows,
-                "PO rate row takes the quote's 3.70 over Settings' 3.60");
+            Check(card2.RateRows.Count == 1 && card2.RateRows[0].Currency == "USD" && card2.RateRows[0].Rate == 3.70m && !card2.ShowRateBoxes,
+                "PO rate row takes the quote's 3.70 over Settings' 3.60, with no box to show");
+            var card3 = new Procure.Models.PoRfqSelection(SampleQuote());
+            card3.UseSettingsRates("AED", poSettings);
+            card3.Items.Single(i => i.ItemName.StartsWith("Gasket")).Currency = "JPY";
+            Check(card3.ShowRateBoxes && card3.RateRows.Single(r => r.Currency == "JPY").NeedsEntry && !card3.RateRows.Single(r => r.Currency == "USD").NeedsEntry,
+                "a PO line in JPY, which Settings has no rate for, shows just that box");
             var gasket = card2.Items.Single(i => i.ItemName.StartsWith("Gasket"));
             gasket.Currency = "EUR";
             Check(card2.RateRows.Count == 2 && card2.RateRows[1].Rate == 4.2m, "a line moved to EUR adds an EUR row from Settings");

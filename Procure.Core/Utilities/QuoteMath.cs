@@ -201,12 +201,17 @@ namespace Procure.Utilities
             {
                 var row = rows.FirstOrDefault(r => r.Currency == c);
                 if (row is null)
-                    rows.Add(new Procure.Models.QuoteRateRow { Currency = c, MainCurrency = main,
-                        Rate = saved is not null && saved.TryGetValue(c, out var kept) && kept > 0m ? kept : DefaultRate(c, main, Cur(localCurrency), settingsToLocal) });
+                {
+                    var rate = saved is not null && saved.TryGetValue(c, out var kept) && kept > 0m ? kept : DefaultRate(c, main, Cur(localCurrency), settingsToLocal);
+                    // Neither the quote nor Settings knows this rate: the window shows a box for it. It stays
+                    // true once typed in, so the box doesn't vanish mid-entry.
+                    rows.Add(new Procure.Models.QuoteRateRow { Currency = c, MainCurrency = main, Rate = rate, NeedsEntry = rate is null });
+                }
                 else if (row.MainCurrency != main)
                 {
                     row.MainCurrency = main;
                     row.Rate = DefaultRate(c, main, Cur(localCurrency), settingsToLocal);
+                    if (row.Rate is null) row.NeedsEntry = true;
                 }
             }
         }

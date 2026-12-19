@@ -56,11 +56,11 @@
                     <TextBox Grid.Column="1" Text="{x:Bind PoNo, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="e.g. PO-2026-101" FontSize="12" FontWeight="SemiBold" />
                     <TextBlock Style="{StaticResource AppText}" Grid.Column="2" Text="Enter a unique PO reference for this supplier" FontSize="11"
                                VerticalAlignment="Center" Foreground="{ThemeResource AppTextSecondary}"
-                               Visibility="{x:Bind HasRateRows, Mode=OneWay, Converter={StaticResource BoolVis}, ConverterParameter=invert}" />
-                    <!-- On the PO Number line: a rate for each currency the selected lines and charges use besides
-                         the quote's - the quote's own rate, else Settings'. Stacked, so more currencies grow it downward. -->
+                               Visibility="{x:Bind ShowRateBoxes, Mode=OneWay, Converter={StaticResource BoolVis}, ConverterParameter=invert}" />
+                    <!-- On the PO Number line: rates come from the quote, else Settings, without being shown. A box
+                         shows only for a currency neither has a rate for. Stacked, so more grow it downward. -->
                     <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center"
-                                Visibility="{x:Bind HasRateRows, Mode=OneWay, Converter={StaticResource BoolVis}}">
+                                Visibility="{x:Bind ShowRateBoxes, Mode=OneWay, Converter={StaticResource BoolVis}}">
                         <TextBlock Style="{StaticResource AppText}" Text="Exchange rates" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Top" Margin="0,6,0,0" Foreground="{ThemeResource AppTextPrimary}" />
                         <ItemsControl ItemsSource="{x:Bind RateRows}" IsTabStop="False">
                             <ItemsControl.ItemsPanel>
@@ -70,7 +70,8 @@
                             </ItemsControl.ItemsPanel>
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="models:QuoteRateRow">
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <StackPanel Orientation="Horizontal" Spacing="6"
+                                                Visibility="{x:Bind NeedsEntry, Mode=OneWay, Converter={StaticResource BoolVis}}">
                                         <TextBlock Style="{StaticResource AppText}" Text="{x:Bind Label}" VerticalAlignment="Center" FontSize="12" />
                                         <TextBox Width="96" TextAlignment="Right" PlaceholderText="rate" FontSize="11.5"
                                                  Text="{x:Bind Rate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}}"

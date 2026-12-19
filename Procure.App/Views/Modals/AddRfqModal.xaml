@@ -114,10 +114,9 @@
                                     <TextBlock Text="Warranty" Style="{StaticResource Lbl}" />
                                     <TextBox Text="{Binding NewRfqWarranty, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" PlaceholderText="e.g. 12 Months" />
                                 </StackPanel>
-                                <!-- Beside Warranty, one row per currency the lines and charges use besides the
-                                     quote's own, stacked downward so the row never wraps; filled from Settings,
-                                     kept with the quote. -->
-                                <StackPanel Grid.Column="5" Spacing="4" Visibility="{Binding HasEditingRfqRates, Converter={StaticResource BoolVis}}">
+                                <!-- Beside Warranty. Rates come from Settings and are kept with the quote, without being
+                                     shown; a box shows only for a currency Settings has no rate for. -->
+                                <StackPanel Grid.Column="5" Spacing="4" Visibility="{Binding ShowEditingRfqRates, Converter={StaticResource BoolVis}}">
                                     <TextBlock Text="Exchange rates" Style="{StaticResource Lbl}" />
                                     <ItemsControl ItemsSource="{Binding EditingRfqRates}" IsTabStop="False">
                                         <ItemsControl.ItemsPanel>
@@ -127,7 +126,8 @@
                                         </ItemsControl.ItemsPanel>
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate x:DataType="models:QuoteRateRow">
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <StackPanel Orientation="Horizontal" Spacing="6"
+                                                            Visibility="{x:Bind NeedsEntry, Mode=OneWay, Converter={StaticResource BoolVis}}">
                                                     <TextBlock Style="{StaticResource AppText}" Text="{x:Bind Label}" VerticalAlignment="Center" FontSize="12.5" />
                                                     <TextBox Width="96" TextAlignment="Right" PlaceholderText="rate"
                                                              Text="{x:Bind Rate, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged, Converter={StaticResource Num}}"
