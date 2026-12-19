@@ -40,15 +40,34 @@ public sealed partial class SettingsPage : Page
         Rail.ItemsSource = Sections;
         Vm.PropertyChanged += OnVmPropertyChanged;
         Loaded += OnLoaded;
+        Procure.App.Platform.LegacyInstallCleanup.Changed += OnOldCopyChanged;
+        Unloaded += (_, _) => Procure.App.Platform.LegacyInstallCleanup.Changed -= OnOldCopyChanged;
         // SelectedThemeMode changes BEFORE the new theme is applied, so that repaint used the old
         // theme's accent shade. Paint again once the page has actually changed theme.
         ActualThemeChanged += (_, _) => PaintModeChips();
         Unloaded += (_, _) => Vm.PropertyChanged -= OnVmPropertyChanged;
     }
 
+    private void OnOldCopyChanged(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(ShowOldCopyNotice);
+
+    private void ShowOldCopyNotice()
+    {
+        var failure = Procure.App.Platform.LegacyInstallCleanup.LastFailure;
+        OldCopyNotice.IsOpen = failure is not null;
+        OldCopyNotice.Message = failure is null ? "" : $"Your data is safe. Reason: {failure}.";
+    }
+
+    private async void RetryOldCopyRemoval_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button b) b.IsEnabled = false;
+        await Procure.App.Platform.LegacyInstallCleanup.RunIfDueAsync();
+        if (sender is Button again) again.IsEnabled = true;
+    }
+
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         SyncFromVm();
+        ShowOldCopyNotice();
         if (_loaded) return;
         _loaded = true;
         try

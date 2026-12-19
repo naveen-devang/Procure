@@ -49,6 +49,14 @@ namespace Procure.Utilities
         public static bool MayRemoveLegacy(string legacyRoot, string dataDir, string dbDir) =>
             !Inside(dataDir, legacyRoot) && !Inside(dbDir, legacyRoot);
 
+        /// <summary>Where the old Velopack copy lives (a rehearsal build's is ProcureMoveTest).</summary>
+        public static string LegacyRoot(string localAppData, bool testBuild) =>
+            Path.Combine(localAppData, testBuild ? "ProcureMoveTest" : "Procure");
+
+        /// <summary>An old copy is there to remove only if both its updater and its app are.</summary>
+        public static bool LegacyCopyPresent(Func<string, bool> fileExists, string legacyRoot) =>
+            fileExists(Path.Combine(legacyRoot, "Update.exe")) && fileExists(Path.Combine(legacyRoot, "current", "Procure.exe"));
+
         private static bool Inside(string path, string root)
         {
             var p = Norm(path);

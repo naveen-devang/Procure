@@ -72,6 +72,21 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>After the move to the new installer: once the board has loaded, remove the old copy.</summary>
+    private static async Task RemoveOldCopyAfterAsync(Task boardLoad)
+    {
+        try
+        {
+            await boardLoad;
+            if (App.Services.GetRequiredService<IUpdateService>() is UpdateService { Kind: InstallKind.Inno })
+                await LegacyInstallCleanup.RunIfDueAsync();
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write("Removing the old copy failed", ex);
+        }
+    }
+
     private async Task CheckForUpdatesInBackgroundAsync()
     {
         await Task.Delay(3000);   // let the first screen settle

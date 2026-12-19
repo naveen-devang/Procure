@@ -523,6 +523,13 @@
                         </Grid>
                         <CheckBox Content="Automatically check for new releases when app starts"
                                   IsChecked="{Binding AutoCheckUpdates, Mode=TwoWay}" />
+                        <!-- After the move to the new installer, if the old copy could not be removed. -->
+                        <InfoBar x:Name="OldCopyNotice" Severity="Warning" IsClosable="False"
+                                 Title="The old copy of Procure could not be removed.">
+                            <InfoBar.ActionButton>
+                                <Button Content="Try again" Click="RetryOldCopyRemoval_Click" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
                         <!-- Once the download is finished the card below says the same thing and
                              carries the button, so this line stands down rather than repeating it. -->
                         <StackPanel Visibility="{Binding IsUpdateDownloaded, Converter={StaticResource BoolVis}, ConverterParameter=invert}">

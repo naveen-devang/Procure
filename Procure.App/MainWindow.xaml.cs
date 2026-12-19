@@ -105,7 +105,8 @@ public sealed partial class MainWindow : Window
         StartReminders();
         // Load the PR Board's rows and the task list while the user is still on the Dashboard (data only,
         // no visual tree), so opening either tab doesn't pay for the whole load on the click.
-        _ = App.Services.GetService(typeof(PrListPageModel)) is PrListPageModel board ? board.PreloadDataAsync() : null;
+        var boardLoad = App.Services.GetService(typeof(PrListPageModel)) is PrListPageModel board ? board.PreloadDataAsync() : Task.CompletedTask;
+        _ = RemoveOldCopyAfterAsync(boardLoad);
         _ = App.Services.GetService(typeof(TodoPageModel)) is TodoPageModel tasks ? tasks.PreloadDataAsync() : null;
     }
 

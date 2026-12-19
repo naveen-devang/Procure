@@ -102,6 +102,13 @@ namespace Procure.Utilities
             Check(!UpdateInstallRules.MayRemoveLegacy(root, root, data), "settings in the old folder keep it");
             Check(!UpdateInstallRules.MayRemoveLegacy(root, data, @"c:\u\appdata\local\procure\current\"), "case and a trailing slash do not matter");
             Check(UpdateInstallRules.MayRemoveLegacy(root, data, @"C:\U\AppData\Local\ProcureData"), "a shared name prefix is not inside");
+
+            Check(UpdateInstallRules.LegacyRoot(@"C:\U\AppData\Local", testBuild: false) == root, "the old copy's folder");
+            Check(UpdateInstallRules.LegacyRoot(@"C:\U\AppData\Local", testBuild: true) == @"C:\U\AppData\Local\ProcureMoveTest", "the rehearsal's old copy");
+            Check(UpdateInstallRules.LegacyCopyPresent(Files(root + @"\Update.exe", root + @"\current\Procure.exe"), root),
+                "Update.exe with current\\Procure.exe is an old copy to remove");
+            Check(!UpdateInstallRules.LegacyCopyPresent(Files(root + @"\Update.exe"), root), "Update.exe alone is not");
+            Check(!UpdateInstallRules.LegacyCopyPresent(Files(root + @"\current\Procure.exe"), root), "current\\Procure.exe alone is not");
         }
     }
 }
