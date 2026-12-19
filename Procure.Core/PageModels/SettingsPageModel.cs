@@ -542,8 +542,7 @@ namespace Procure.PageModels
             catch (Exception ex)
             {
                 IsStatusError = true;
-                UpdateStatusMessage = $"Download failed: {ex.Message}";
-                _errorHandler.HandleError(ex);
+                UpdateStatusMessage = Utilities.UpdateCheckMessages.DownloadFailure(ex);   // the page says it; no pop-up as well
             }
         }
 

@@ -209,7 +209,11 @@ public sealed class UpdateService : IUpdateService
                 progress?.Report(f);
             }
             void OnFinished(AppCastItem i, string path) => done.TrySetResult(path);
-            void OnError(AppCastItem i, string? path, Exception e) => done.TrySetException(e);
+            // NetSparkle reports a file whose signature did not check out as a NetSparkleException (network
+            // failures keep their own types); say so in a type the page can word plainly.
+            void OnError(AppCastItem i, string? path, Exception e) => done.TrySetException(e is NetSparkleException
+                ? new InvalidDataException("The downloaded installer's signature did not check out.", e)
+                : e);
             void OnCanceled(AppCastItem i, string path) => done.TrySetCanceled();
 
             sparkle.DownloadMadeProgress += OnProgress;

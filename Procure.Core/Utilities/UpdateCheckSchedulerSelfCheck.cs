@@ -52,6 +52,15 @@ namespace Procure.Utilities
                     throw new InvalidOperationException("A server error must say try again later.");
                 if (!Fail(new System.Net.Http.HttpRequestException("x", new System.Net.Sockets.SocketException())).StartsWith("No internet"))
                     throw new InvalidOperationException("No network must say no internet connection.");
+                // ...and for a failed download: plain words, never the library's own text.
+                string DlFail(Exception e) => UpdateCheckMessages.DownloadFailure(e);
+                if (DlFail(new System.IO.InvalidDataException("Downloaded file has invalid signature!"))
+                    != "The download did not pass its safety check, so nothing was installed. Try again later.")
+                    throw new InvalidOperationException("A bad signature must say the safety check failed.");
+                if (!DlFail(new System.Net.Http.HttpRequestException("x", new System.Net.Sockets.SocketException())).StartsWith("No internet"))
+                    throw new InvalidOperationException("A download with no network must say no internet connection.");
+                if (DlFail(new InvalidOperationException("Some library message")) != "The download did not finish. Try again.")
+                    throw new InvalidOperationException("Any other download failure must say it did not finish.");
                 if (UpdateCheckMessages.UpToDate("v2.0.4") != "You're up to date (v2.0.4).")
                     throw new InvalidOperationException("Up-to-date wording changed.");
 
